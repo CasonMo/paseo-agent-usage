@@ -491,6 +491,17 @@ export function visiblePageCards(page: DashboardPage, scope: DashboardScope): Da
   });
 }
 
+export function dropdownPosition(
+  panel: { width: number; height: number },
+  button: { x: number; y: number; width: number; height: number },
+) {
+  const margin = 8;
+  const width = Math.min(Math.max(180, button.width), panel.width - 2 * margin);
+  const left = Math.max(margin, Math.min(button.x, panel.width - width - margin));
+  const top = Math.max(margin, Math.min(button.y + button.height + 4, panel.height - 64));
+  return { left, top, width, maxHeight: Math.min(440, panel.height - top - margin) };
+}
+
 export function splitRows(cards: readonly DashboardCard[], compact: boolean): DashboardCard[][] {
   if (compact) return cards.map((instance) => [instance]);
   const rows: DashboardCard[][] = [];

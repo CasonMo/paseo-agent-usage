@@ -4,6 +4,7 @@ import {
   addPage,
   defaultDashboard,
   deletePage,
+  dropdownPosition,
   moveCard,
   movePage,
   removeCard,
@@ -16,6 +17,18 @@ import {
   toggleCardSpan,
   visiblePageCards,
 } from "../client/dashboard-model";
+
+const panel = { width: 800, height: 600 };
+const button = { x: 240, y: 16, width: 90, height: 28 };
+const menu = dropdownPosition(panel, button);
+assert.equal(menu.left, button.x);
+assert.equal(menu.top, button.y + button.height + 4);
+const rightMenu = dropdownPosition(panel, { ...button, x: 700 });
+assert.equal(rightMenu.left + rightMenu.width, panel.width - 8);
+const shortMenu = dropdownPosition({ width: 300, height: 180 }, { ...button, x: 0, width: 320 });
+assert.equal(shortMenu.left, 8);
+assert.equal(shortMenu.width, 284);
+assert.equal(shortMenu.top + shortMenu.maxHeight, 172);
 
 let config = defaultDashboard();
 assert.equal(config.pages.length, 6, "six preset pages");

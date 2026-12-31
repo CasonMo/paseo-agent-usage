@@ -5,6 +5,7 @@ Paseo plugin: token usage statistics for coding agents, computed from their loca
 - Sidebar footer row still shows today's token total and opens the dashboard
 - The dashboard header shows a dismissible open-source co-creation banner with direct GitHub issue and pull-request links; dismissing it hides the banner permanently, while Settings keeps both links
 - Dashboard with six preset pages: Overview, Composition, Efficiency, Rhythm, Sessions, Compare
+- On desktop, Device, Agent, Range and Granularity open below their toolbar buttons without dimming the charts. Choose an option, click outside or press Esc to close. Compact layouts keep the centered picker.
 - Every chart is a card: move up/down, switch full/half width, hide or remove; the layout is saved per page
 - Card titles carry a circled question mark: hover or tap it for the chart description; the custom-range calendar stays collapsed behind "Edit dates"
 - Custom pages: create a blank page or duplicate the current one, rename, reorder, hide or delete; a searchable chart catalog and page manager are built in (custom pages live in the aggregate view; the agent view reuses the preset pages)

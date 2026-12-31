@@ -1,5 +1,7 @@
 /** Dev-only: exercise the hosts config read/write/merge logic. */
-import { applyHostForms, readHostsFile, writeHostsFile } from "../remote/hosts-file";
+import { applyHostForms, readHostsFile, serializeHostsFile } from "../remote/hosts-file";
+import { emptyState } from "../scan/state";
+import { openStateStore } from "../scan/storage";
 
 async function main(): Promise<void> {
   const dir = `/tmp/agent-usage-hosts-test-${Date.now()}`;
@@ -9,7 +11,10 @@ async function main(): Promise<void> {
   ];
   let result = applyHostForms([], forms);
   console.log("apply1 error:", result.error, "| hosts:", JSON.stringify(result.hosts));
-  await writeHostsFile(dir, result.hosts);
+  const opened = await openStateStore(dir, { kind: "local" });
+  if (opened.mode !== "read-write" || !opened.store.writable()) throw new Error("synthetic hosts dir is not writable");
+  await opened.store.commit({ hostsText: serializeHostsFile(result.hosts), stateJson: JSON.stringify(emptyState()) });
+  await opened.store.close();
   const readBack = await readHostsFile(dir);
   console.log("readback:", JSON.stringify(readBack));
   result = applyHostForms(readBack, [

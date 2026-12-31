@@ -7,7 +7,7 @@ import { Pressable, ScrollView, Switch, Text, TextInput, View } from "react-nati
 import { estimateTokenCost, normalizeModelId } from "../shared/pricing";
 import { DEFAULT_ARCHIVE_RETENTION_DAYS } from "../shared/usage";
 import type { CustomModelPriceConfig, UsageGranularity, UsagePrefs, UsageRangeKey } from "../shared/usage";
-import { PREFS_QUERY_KEY, useAgentsConfig, usePrefs, useSetAgentsConfig, useSetPrefs, useUsageReport } from "./data";
+import { PREFS_QUERY_KEY, useAgentsConfig, useInvalidateUsage, usePrefs, useSetAgentsConfig, useSetPrefs, useUnpricedModels } from "./data";
 import { formatUsd } from "./format";
 import { detectSystemLocale, setLanguageMode, useI18n, type DictKey, type LanguageMode } from "./i18n";
 import { ISSUE_URL } from "./links";
@@ -33,6 +33,7 @@ const RETENTION_OPTIONS: ReadonlyArray<{ days: number; key: DictKey }> = [
 ];
 
 function GeneralSection({ theme, compact }: { theme: Theme; compact: boolean }) {
+  const invalidateUsage = useInvalidateUsage();
   const { t } = useI18n();
   const prefsQuery = usePrefs(detectSystemLocale());
   const setCall = useSetPrefs();
@@ -42,27 +43,27 @@ function GeneralSection({ theme, compact }: { theme: Theme; compact: boolean }) 
   const styles = useMemo(
     () =>
       ({
-        section: { backgroundColor: theme.colors.surface1, borderRadius: 10, padding: 12, gap: 10 },
-        sectionTitle: { fontSize: 13, fontWeight: "600", color: theme.colors.foreground },
+        section: { backgroundColor: theme.colors.surface1, borderRadius: 16, padding: 16, gap: 12 },
+        sectionTitle: { fontSize: 14, fontWeight: "600", color: theme.colors.foreground },
         field: { gap: 6 },
-        fieldLabel: { fontSize: 11, color: theme.colors.foregroundMuted },
-        hint: { fontSize: 10, color: theme.colors.foregroundMuted },
+        fieldLabel: { fontSize: 12, color: theme.colors.foregroundMuted },
+        hint: { fontSize: 11, color: theme.colors.foregroundMuted },
         chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
         chip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: theme.colors.surface0 },
         chipActive: { backgroundColor: theme.colors.accent },
-        chipText: { fontSize: 11, color: theme.colors.foregroundMuted },
+        chipText: { fontSize: 12, color: theme.colors.foregroundMuted },
         chipTextActive: { color: theme.colors.accentForeground },
         input: {
-          borderRadius: 8,
+          borderRadius: 12,
           backgroundColor: theme.colors.surface0,
           paddingHorizontal: 10,
           paddingVertical: 6,
-          fontSize: 12,
+          fontSize: 13,
           color: theme.colors.foreground,
         },
-        saveButton: { alignSelf: "flex-start", paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, backgroundColor: theme.colors.accent },
-        saveButtonText: { fontSize: 12, color: theme.colors.accentForeground },
-        errorText: { fontSize: 11, color: theme.colors.statusDanger },
+        saveButton: { alignSelf: "flex-start", paddingHorizontal: 12, paddingVertical: 6, borderRadius: 12, backgroundColor: theme.colors.accent },
+        saveButtonText: { fontSize: 13, color: theme.colors.accentForeground },
+        errorText: { fontSize: 12, color: theme.colors.statusDanger },
       }) satisfies Record<string, ViewStyle | TextStyle>,
     [theme, compact],
   );
@@ -127,8 +128,7 @@ function GeneralSection({ theme, compact }: { theme: Theme; compact: boolean }) 
       if (result.saved) {
         queryClient.setQueryData(PREFS_QUERY_KEY, next);
         setLanguageMode(next.language);
-        void queryClient.invalidateQueries({ queryKey: ["agent-usage"] });
-        void queryClient.invalidateQueries({ queryKey: ["agent-usage-agent"] });
+        void invalidateUsage();
       } else {
         setMessage(result.error ?? t("common.saveFailed"));
       }
@@ -351,7 +351,8 @@ function formatPriceRuleSummary(entry: CustomModelPriceConfig): string {
 function PricingSection({ theme, compact }: { theme: Theme; compact: boolean }) {
   const { t } = useI18n();
   const prefsQuery = usePrefs(detectSystemLocale());
-  const reportQuery = useUsageReport("30d");
+  const unpricedQuery = useUnpricedModels();
+  const invalidateUsage = useInvalidateUsage();
   const setCall = useSetPrefs();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<PriceDraft | null>(null);
@@ -361,49 +362,49 @@ function PricingSection({ theme, compact }: { theme: Theme; compact: boolean }) 
   const styles = useMemo(
     () =>
       ({
-        section: { backgroundColor: theme.colors.surface1, borderRadius: 10, padding: 12, gap: 10 },
+        section: { backgroundColor: theme.colors.surface1, borderRadius: 16, padding: 16, gap: 12 },
         sectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-        sectionTitle: { fontSize: 13, fontWeight: "600", color: theme.colors.foreground },
-        hint: { fontSize: 10, color: theme.colors.foregroundMuted },
-        banner: { borderRadius: 8, padding: 8, backgroundColor: theme.colors.surface0 },
+        sectionTitle: { fontSize: 14, fontWeight: "600", color: theme.colors.foreground },
+        hint: { fontSize: 11, color: theme.colors.foregroundMuted },
+        banner: { borderRadius: 12, padding: 8, backgroundColor: theme.colors.surface0 },
         bannerOk: { borderLeftWidth: 3, borderLeftColor: theme.colors.statusSuccess },
         bannerError: { borderLeftWidth: 3, borderLeftColor: theme.colors.statusDanger },
-        bannerText: { fontSize: 11, color: theme.colors.foreground },
-        itemCard: { gap: 6, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface0 },
+        bannerText: { fontSize: 12, color: theme.colors.foreground },
+        itemCard: { gap: 6, padding: 12, borderRadius: 12, backgroundColor: theme.colors.surface0 },
         itemHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-        itemModel: { fontSize: 12, fontWeight: "600", color: theme.colors.foreground, flex: 1 },
-        itemMeta: { fontSize: 10, color: theme.colors.foregroundMuted, fontVariant: ["tabular-nums"] },
+        itemModel: { fontSize: 13, fontWeight: "600", color: theme.colors.foreground, flex: 1 },
+        itemMeta: { fontSize: 11, color: theme.colors.foregroundMuted, fontVariant: ["tabular-nums"] },
         buttonRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-        smallButton: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, backgroundColor: theme.colors.surface0 },
-        smallButtonOnCard: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, backgroundColor: theme.colors.surface1 },
-        smallButtonText: { fontSize: 11, color: theme.colors.foreground },
-        smallButtonDangerText: { fontSize: 11, color: theme.colors.statusDanger },
-        primaryButton: { paddingHorizontal: 14, paddingVertical: 6, borderRadius: 8, backgroundColor: theme.colors.accent },
-        primaryButtonText: { fontSize: 12, color: theme.colors.accentForeground, fontWeight: "600" },
+        smallButton: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12, backgroundColor: theme.colors.surface0 },
+        smallButtonOnCard: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12, backgroundColor: theme.colors.surface1 },
+        smallButtonText: { fontSize: 12, color: theme.colors.foreground },
+        smallButtonDangerText: { fontSize: 12, color: theme.colors.statusDanger },
+        primaryButton: { paddingHorizontal: 14, paddingVertical: 6, borderRadius: 12, backgroundColor: theme.colors.accent },
+        primaryButtonText: { fontSize: 13, color: theme.colors.accentForeground, fontWeight: "600" },
         chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
         chip: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999, backgroundColor: theme.colors.surface0, borderWidth: 1, borderColor: theme.colors.border },
-        chipText: { fontSize: 10, color: theme.colors.foreground },
+        chipText: { fontSize: 11, color: theme.colors.foreground },
         field: { gap: 4 },
         row2: { flexDirection: "row", gap: 8 },
         flexField: { flex: 1, gap: 4 },
-        fieldLabel: { fontSize: 11, color: theme.colors.foregroundMuted },
+        fieldLabel: { fontSize: 12, color: theme.colors.foregroundMuted },
         input: {
-          fontSize: 12,
+          fontSize: 13,
           color: theme.colors.foreground,
           backgroundColor: theme.colors.surface0,
-          borderRadius: 8,
+          borderRadius: 12,
           paddingHorizontal: 10,
           paddingVertical: 7,
           borderWidth: 1,
           borderColor: theme.colors.border,
         },
-        previewText: { fontSize: 10, color: theme.colors.foregroundMuted, fontVariant: ["tabular-nums"] },
+        previewText: { fontSize: 11, color: theme.colors.foregroundMuted, fontVariant: ["tabular-nums"] },
       }) satisfies Record<string, ViewStyle | TextStyle>,
     [theme, compact],
   );
 
   const customPrices = prefsQuery.data?.customModelPrices ?? [];
-  const unpricedModels = reportQuery.data?.totals.unpricedModels ?? [];
+  const unpricedModels = unpricedQuery.data?.unpricedModels ?? [];
 
   const persistPrices = async (entries: CustomModelPriceConfig[]): Promise<boolean> => {
     if (busy) return false;
@@ -422,8 +423,7 @@ function PricingSection({ theme, compact }: { theme: Theme; compact: boolean }) 
       if (result.saved) {
         queryClient.setQueryData(PREFS_QUERY_KEY, next);
         setMessage({ kind: "ok", text: t("config.pricing.saved") });
-        void queryClient.invalidateQueries({ queryKey: ["agent-usage"] });
-        void queryClient.invalidateQueries({ queryKey: ["agent-usage-agent"] });
+        void invalidateUsage();
         return true;
       }
       setMessage({ kind: "error", text: result.error ?? t("common.saveFailed") });
@@ -650,6 +650,7 @@ function PricingSection({ theme, compact }: { theme: Theme; compact: boolean }) 
 }
 
 function AgentsSection({ theme, compact }: { theme: Theme; compact: boolean }) {
+  const invalidateUsage = useInvalidateUsage();
   const query = useAgentsConfig();
   const setCall = useSetAgentsConfig();
   const queryClient = useQueryClient();
@@ -659,12 +660,12 @@ function AgentsSection({ theme, compact }: { theme: Theme; compact: boolean }) {
   const styles = useMemo(
     () =>
       ({
-        section: { backgroundColor: theme.colors.surface1, borderRadius: 10, padding: 12, gap: 10 },
-        sectionTitle: { fontSize: 13, fontWeight: "600", color: theme.colors.foreground },
-        hint: { fontSize: 10, color: theme.colors.foregroundMuted },
+        section: { backgroundColor: theme.colors.surface1, borderRadius: 16, padding: 16, gap: 12 },
+        sectionTitle: { fontSize: 14, fontWeight: "600", color: theme.colors.foreground },
+        hint: { fontSize: 11, color: theme.colors.foregroundMuted },
         row: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-        rowName: { fontSize: 12, color: theme.colors.foreground },
-        errorText: { fontSize: 11, color: theme.colors.statusDanger },
+        rowName: { fontSize: 13, color: theme.colors.foreground },
+        errorText: { fontSize: 12, color: theme.colors.statusDanger },
       }) satisfies Record<string, ViewStyle | TextStyle>,
     [theme, compact],
   );
@@ -679,7 +680,7 @@ function AgentsSection({ theme, compact }: { theme: Theme; compact: boolean }) {
       const result = await setCall({ agents: next.map(({ id: agentId, enabled: value }) => ({ id: agentId, enabled: value })) });
       if (result.saved) {
         queryClient.setQueryData(["agent-usage-agents"], { agents: next });
-        void queryClient.invalidateQueries({ queryKey: ["agent-usage"] });
+        void invalidateUsage();
       } else {
         setMessage(result.error ?? t("common.saveFailed"));
       }
@@ -717,11 +718,11 @@ function FeedbackSection({ theme }: { theme: Theme }) {
   const styles = useMemo(
     () =>
       ({
-        section: { backgroundColor: theme.colors.surface1, borderRadius: 10, padding: 12, gap: 8 },
-        sectionTitle: { fontSize: 13, fontWeight: "600", color: theme.colors.foreground },
-        hint: { fontSize: 10, color: theme.colors.foregroundMuted },
+        section: { backgroundColor: theme.colors.surface1, borderRadius: 16, padding: 16, gap: 10 },
+        sectionTitle: { fontSize: 14, fontWeight: "600", color: theme.colors.foreground },
+        hint: { fontSize: 11, color: theme.colors.foregroundMuted },
         item: { gap: 2, paddingVertical: 2 },
-        link: { fontSize: 12, color: theme.colors.accent },
+        link: { fontSize: 13, color: theme.colors.accent },
       }) satisfies Record<string, ViewStyle | TextStyle>,
     [theme],
   );
@@ -751,9 +752,9 @@ export function ConfigScreen({ theme, layout, onBack }: PluginSurfaceProps & { o
         screen: { flex: 1, backgroundColor: theme.colors.surface0 },
         content: { padding: compact ? 14 : 20, gap: compact ? 14 : 16, paddingBottom: 48 },
         headerRow: { flexDirection: "row", alignItems: "center", gap: 10 },
-        backButton: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: theme.colors.surface1 },
-        backText: { fontSize: 12, color: theme.colors.foreground },
-        title: { fontSize: 17, fontWeight: "700", color: theme.colors.foreground, flex: 1 },
+        backButton: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 12, backgroundColor: theme.colors.surface1 },
+        backText: { fontSize: 13, color: theme.colors.foreground },
+        title: { fontSize: 20, fontWeight: "700", color: theme.colors.foreground, flex: 1 },
       }) satisfies Record<string, ViewStyle | TextStyle>,
     [theme, compact],
   );

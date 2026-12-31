@@ -1,17 +1,24 @@
 import type { UsageAgent, UsageOrigin, UsageSeriesPoint, UsageSessionItem, UsageTotals } from "../../shared/usage";
-import type { DashboardData } from "../dashboard-data";
+import type { DashboardViewData } from "../dashboard-data";
 import { cacheHitRate } from "../dashboard-data";
 import type { Locale } from "../dashboard-model";
+import type { ChartBucket } from "../dashboard-ui";
 import type { Theme } from "../visuals";
 import { formatCount, formatDurationMs, formatTokens, formatUsd } from "../format";
 
+export { originStatus, originSync, scanStatus } from "./status";
+
 export interface CardProps {
-  data: DashboardData;
+  data: DashboardViewData;
   theme: Theme;
   compact: boolean;
   locale: Locale;
   budgetUsd?: number;
   localAlias?: string;
+}
+
+export function missingDataText(locale: Locale): string {
+  return pick(locale, "该图表所需数据未返回，请刷新重试。", "Data for this chart was not returned; refresh and try again.");
 }
 
 export function pick(locale: Locale, zh: string, en: string): string {
@@ -37,10 +44,16 @@ export function percentText(value: number | null, digits = 0): string {
   return `${(value * 100).toFixed(digits)}%`;
 }
 
-export function downsampleSeries(series: readonly UsageSeriesPoint[], limit: number): UsageSeriesPoint[] {
+type SampledPoint = UsageSeriesPoint & ChartBucket;
+
+export function chartLabel({ key, sourceKeys, label, full }: SampledPoint) {
+  return { key, sourceKeys, label, detail: full };
+}
+
+export function downsampleSeries(series: readonly UsageSeriesPoint[], limit: number): SampledPoint[] {
   if (series.length <= limit || limit <= 0) return [...series];
   const size = Math.ceil(series.length / limit);
-  const output: UsageSeriesPoint[] = [];
+  const output: SampledPoint[] = [];
   for (let index = 0; index < series.length; index += size) {
     const group = series.slice(index, index + size);
     const first = group[0];
@@ -56,6 +69,7 @@ export function downsampleSeries(series: readonly UsageSeriesPoint[], limit: num
     }
     output.push({
       key: first.key,
+      sourceKeys: group.map((point) => point.key),
       label: first.label,
       full: group.length > 1 ? `${first.full} – ${last.full}` : first.full,
       totalTokens: sum(group.map((point) => point.totalTokens)),
@@ -169,19 +183,6 @@ export function unpricedSummary(unpricedTokens: number, unpricedModels: readonly
     `未定价 ${formatTokens(unpricedTokens)} tok（${list}），可在「配置 → 模型定价」自定义单价。`,
     `${formatTokens(unpricedTokens)} unpriced tok (${list}); add custom rates in Settings → Model pricing.`,
   );
-}
-
-export function originStatus(locale: Locale, status: UsageOrigin["status"]): string {
-  if (status === "ok") return pick(locale, "正常", "OK");
-  if (status === "pulling") return pick(locale, "拉取中", "Pulling");
-  if (status === "error") return pick(locale, "失败", "Error");
-  return pick(locale, "未拉取", "Never");
-}
-
-export function originSync(locale: Locale, origin: UsageOrigin): string {
-  if (origin.lastError) return origin.lastError;
-  if (!origin.lastPullAt) return pick(locale, "本机数据", "Local data");
-  return new Date(origin.lastPullAt).toLocaleString(locale === "zh" ? "zh-CN" : "en-US", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
 export function formatBucket(kind: "duration" | "tokens" | "requests" | "usd", from: number, to: number | null): string {

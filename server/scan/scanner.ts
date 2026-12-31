@@ -20,7 +20,7 @@ import { AGY, scanAgy } from "./agy";
 export interface ScanCallbacks {
   shouldStop(): boolean;
   onProgress(done: number, total: number): void;
-  onCheckpoint(): void;
+  onCheckpoint(): void | Promise<void>;
 }
 
 export interface ScanOptions {
@@ -61,13 +61,13 @@ export async function scanAll(
   let done = 0;
   let checkpointAt = Date.now();
   callbacks.onProgress(done, total);
-  const tick = () => {
+  const tick = async () => {
     done += 1;
     callbacks.onProgress(done, total);
     const nowTick = Date.now();
     if (nowTick - checkpointAt > 5000) {
       checkpointAt = nowTick;
-      callbacks.onCheckpoint();
+      await callbacks.onCheckpoint();
     }
   };
   const run = async (files: string[], scanOne: (state: ScanState, path: string) => Promise<void>): Promise<boolean> => {
@@ -78,7 +78,7 @@ export async function scanAll(
       } catch (error) {
         console.error("[agent-usage] scan failed for", file, error);
       }
-      tick();
+      await tick();
     }
     return true;
   };
@@ -92,7 +92,7 @@ export async function scanAll(
     } catch (error) {
       console.error("[agent-usage] opencode scan failed", error);
     }
-    tick();
+    await tick();
   }
   if (on("codex") && !(await run(codexFiles, scanCodexFile))) return;
   if (on(AGY)) {
@@ -102,10 +102,12 @@ export async function scanAll(
     } catch {
       console.warn("[agent-usage] agy scan could not read the local conversation databases");
     }
-    tick();
+    if (callbacks.shouldStop()) return;
+    await tick();
   }
+  if (callbacks.shouldStop()) return;
   pruneArchivedHistory(state, retentionDays, now);
-  callbacks.onCheckpoint();
+  await callbacks.onCheckpoint();
 }
 
 async function collectRoots(roots: string[]): Promise<string[]> {

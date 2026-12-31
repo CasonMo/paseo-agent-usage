@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { st } from "../i18n";
 import { join } from "node:path";
 import { parseHostsConfig, type HostConfig } from "./ssh";
@@ -69,10 +69,7 @@ export function applyHostForms(existing: HostConfig[], forms: HostForm[]): { hos
   return { hosts, error: null };
 }
 
-export async function writeHostsFile(dir: string, hosts: HostConfig[]): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
-  const file = join(dir, "hosts.json");
-  const temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+export function serializeHostsFile(hosts: HostConfig[]): string {
   const serialized = hosts.map((host) => ({
     name: host.name,
     target: host.target,
@@ -85,7 +82,5 @@ export async function writeHostsFile(dir: string, hosts: HostConfig[]): Promise<
     ...(host.cacheDir ? { cacheDir: host.cacheDir } : {}),
     ...(host.timeoutMs ? { timeoutMs: host.timeoutMs } : {}),
   }));
-  await writeFile(temporary, JSON.stringify(serialized, null, 2), { mode: 0o600 });
-  await rename(temporary, file);
-  await chmod(file, 0o600).catch(() => {});
+  return JSON.stringify(serialized, null, 2);
 }

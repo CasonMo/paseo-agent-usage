@@ -1,3 +1,4 @@
+import "./test-isolation-gate.cjs";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -238,7 +239,7 @@ async function main(): Promise<void> {
       assert.equal(after.totals.unpricedTokens, 0, "custom price saved in prefs must update report immediately");
       assert.equal(after.totals.estimatedCostUsd, 24.33, "20.325 + 4.00 = 24.325 -> 24.33");
     } finally {
-      service.stop();
+      await service.stop();
     }
   } finally {
     if (previousPaseoHome === undefined) delete process.env.PASEO_HOME;

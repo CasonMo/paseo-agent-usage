@@ -1,5 +1,15 @@
-import { DASHBOARD_MAX_CARDS, DASHBOARD_MAX_PAGES } from "../shared/usage";
-import type { DashboardCard, DashboardConfig, DashboardPage, DashboardSpan } from "../shared/usage";
+import { DASHBOARD_MAX_CARDS, DASHBOARD_MAX_PAGES, usagePartSchema } from "../shared/usage";
+import type {
+  DashboardCard,
+  DashboardConfig,
+  DashboardPage,
+  DashboardSpan,
+  UsageGranularity,
+  UsagePart,
+  UsageQueryInput,
+  UsageViewData,
+  UsageViewResult,
+} from "../shared/usage";
 
 export type Locale = "zh" | "en";
 export type PageId = "overview" | "composition" | "efficiency" | "rhythm" | "sessions" | "compare";
@@ -294,6 +304,159 @@ export const CARD_CATALOG: Record<CardId, CardMeta> = {
   },
 };
 
+const PART_ORDER: readonly UsagePart[] = usagePartSchema.options;
+
+export const CARD_PARTS: Record<CardId, readonly UsagePart[]> = {
+  pulse: ["totals", "previousTotals", "activeDays", "series", "firstDay"],
+  trend: ["series"],
+  periodCompare: ["totals", "previousTotals"],
+  anomaly: ["series"],
+  agentShare: ["agents"],
+  hostCompare: [],
+  tokenComposition: ["totals"],
+  modelRank: ["models"],
+  projectRank: ["projects"],
+  agentModel: ["agents", "agentModels"],
+  projectAgent: ["projectAgents"],
+  treemap: ["agents", "agentModels", "projectAgents"],
+  cacheHit: ["totals", "series"],
+  cacheFlow: ["totals", "series"],
+  avgRequest: ["totals", "series"],
+  ioStructure: ["totals", "series"],
+  efficiencyQuadrant: ["models"],
+  cost: ["totals", "agents", "series"],
+  cumulative: ["series", "agents"],
+  calendar: ["calendar"],
+  punchcard: ["hourOfWeek"],
+  hourly: ["hourOfDay", "sessionStarts"],
+  weekday: ["weekday"],
+  activity: ["calendar"],
+  timeAgent: ["agentHours"],
+  sessionScatter: ["sessionStats"],
+  sessionDistribution: ["sessionStats"],
+  topSessions: ["sessionStats"],
+  swimlane: ["sessionStats"],
+  requestSize: ["requestStats"],
+  recentPace: ["requestStats"],
+  sessionTable: ["sessionStats"],
+  requestLog: ["requestStats"],
+  agentRadar: ["agents"],
+  budget: ["monthToDate", "agents"],
+  coverage: ["activeDays", "firstDay"],
+};
+
+const AGGREGATE_ONLY_PARTS = new Set<UsagePart>(["agents", "previousAgents", "agentModels", "projectAgents", "agentHours"]);
+
+export function cardParts(id: CardId, scope: DashboardScope): UsagePart[] {
+  if (scope === "agent" && CARD_CATALOG[id].aggregateOnly) return [];
+  const parts = new Set<UsagePart>();
+  if (scope === "agent") {
+    if (id === "sessionTable") {
+      parts.add("sessions");
+      parts.add("sessionCount");
+    } else if (id === "requestLog") {
+      parts.add("requests");
+    } else {
+      for (const part of CARD_PARTS[id]) {
+        if (part === "agents") parts.add("totals");
+        else if (part === "previousAgents") parts.add("previousTotals");
+        else if (!AGGREGATE_ONLY_PARTS.has(part)) parts.add(part);
+      }
+    }
+  } else {
+    for (const part of CARD_PARTS[id]) parts.add(part);
+  }
+  return PART_ORDER.filter((part) => parts.has(part));
+}
+
+export function partsForCards(cards: readonly DashboardCard[], scope: DashboardScope): UsagePart[] {
+  const parts = new Set<UsagePart>();
+  for (const instance of cards) {
+    if (instance.hidden) continue;
+    if (!isCardId(instance.card)) continue;
+    if (scope === "agent" && CARD_CATALOG[instance.card].aggregateOnly) continue;
+    for (const part of cardParts(instance.card, scope)) parts.add(part);
+  }
+  return PART_ORDER.filter((part) => parts.has(part));
+}
+
+export interface DashboardViewSnapshot {
+  result: UsageViewResult;
+  pageId: string | null;
+  scope: DashboardScope;
+  agent: string | null;
+  origin: string | null;
+  scopeKey: string;
+  granularity: UsageGranularity;
+}
+
+export function canReuseCard(
+  cardId: CardId,
+  scope: DashboardScope,
+  current: { pageId: string | null; scopeKey: string; granularity: UsageGranularity },
+  previous: DashboardViewSnapshot | null,
+): boolean {
+  if (!previous || previous.pageId !== current.pageId || previous.scope !== scope || previous.scopeKey !== current.scopeKey) return false;
+  const required = cardParts(cardId, scope);
+  if (!required.every((part) => previous.result.data[part] !== undefined)) return false;
+  return !required.includes("series") || previous.granularity === current.granularity;
+}
+
+export function canKeepPreviousModel(
+  previous: DashboardViewSnapshot | null,
+  current: { pageId: string | null; scope: DashboardScope; agent: string | null; origin: string | null },
+): boolean {
+  return Boolean(
+    previous &&
+      previous.pageId === current.pageId &&
+      previous.scope === current.scope &&
+      previous.agent === current.agent &&
+      previous.origin === current.origin,
+  );
+}
+
+export interface CardReusePlan {
+  reusable: ReadonlySet<string>;
+  allReusable: boolean;
+  series: UsageViewData["series"];
+}
+
+export function planCardReuse(
+  cards: readonly DashboardCard[],
+  scope: DashboardScope,
+  current: { pageId: string | null; scopeKey: string; granularity: UsageGranularity },
+  previous: DashboardViewSnapshot | null,
+): CardReusePlan {
+  const reusable = new Set<string>();
+  let visible = 0;
+  let series: UsageViewData["series"];
+  for (const instance of cards) {
+    if (instance.hidden || !isCardId(instance.card)) continue;
+    visible += 1;
+    if (!canReuseCard(instance.card, scope, current, previous)) continue;
+    reusable.add(instance.iid);
+    if (cardParts(instance.card, scope).includes("series")) series = previous?.result.data.series;
+  }
+  return { reusable, allReusable: visible > 0 && reusable.size === visible, series };
+}
+
+export type LoadFailureMode = "none" | "blocked" | "card" | "banner";
+
+export function loadFailureMode(input: {
+  hasCurrentData: boolean;
+  hasQueryData: boolean;
+  reusePlan: CardReusePlan | null;
+  isError: boolean;
+  spanInvalid: boolean;
+}): LoadFailureMode {
+  if (!input.isError || input.spanInvalid) return "none";
+  if (input.hasCurrentData) return "banner";
+  if (input.reusePlan?.allReusable) return "banner";
+  if ((input.reusePlan?.reusable.size ?? 0) > 0) return "card";
+  if (input.hasQueryData) return "none";
+  return "blocked";
+}
+
 const CARD_IDS = new Set<string>(Object.keys(CARD_CATALOG));
 
 export function isCardId(id: string): id is CardId {
@@ -351,12 +514,12 @@ export const DEFAULT_PAGES: DashboardPage[] = [
     builtin: true,
     customized: false,
     cards: [
-      card("composition:token", "tokenComposition", "half"),
+      card("composition:token", "tokenComposition", "full"),
       card("composition:model", "modelRank", "half"),
       card("composition:project", "projectRank", "half"),
+      card("composition:treemap", "treemap", "full"),
       card("composition:agent-model", "agentModel", "full"),
       card("composition:project-agent", "projectAgent", "full"),
-      card("composition:treemap", "treemap", "full"),
     ],
   },
   {
@@ -369,7 +532,7 @@ export const DEFAULT_PAGES: DashboardPage[] = [
       card("efficiency:avg-request", "avgRequest", "half"),
       card("efficiency:io", "ioStructure", "half"),
       card("efficiency:quadrant", "efficiencyQuadrant", "full"),
-      card("efficiency:cost", "cost", "half"),
+      card("efficiency:cost", "cost", "full"),
       card("efficiency:cumulative", "cumulative", "full"),
     ],
   },
@@ -378,11 +541,11 @@ export const DEFAULT_PAGES: DashboardPage[] = [
     builtin: true,
     customized: false,
     cards: [
+      card("rhythm:activity", "activity", "full"),
       card("rhythm:calendar", "calendar", "full"),
-      card("rhythm:punchcard", "punchcard", "full"),
       card("rhythm:hourly", "hourly", "half"),
       card("rhythm:weekday", "weekday", "half"),
-      card("rhythm:activity", "activity", "full"),
+      card("rhythm:punchcard", "punchcard", "full"),
       card("rhythm:time-agent", "timeAgent", "full"),
     ],
   },
@@ -391,9 +554,9 @@ export const DEFAULT_PAGES: DashboardPage[] = [
     builtin: true,
     customized: false,
     cards: [
-      card("sessions:scatter", "sessionScatter", "full"),
       card("sessions:distribution", "sessionDistribution", "half"),
       card("sessions:top", "topSessions", "half"),
+      card("sessions:scatter", "sessionScatter", "full"),
       card("sessions:swimlane", "swimlane", "full"),
       card("sessions:request-size", "requestSize", "half"),
       card("sessions:pace", "recentPace", "half"),
@@ -408,9 +571,9 @@ export const DEFAULT_PAGES: DashboardPage[] = [
     cards: [
       card("compare:radar", "agentRadar", "full"),
       card("compare:period", "periodCompare", "half"),
+      card("compare:coverage", "coverage", "half"),
       card("compare:cost", "cost", "half"),
       card("compare:budget", "budget", "half"),
-      card("compare:coverage", "coverage", "half"),
     ],
   },
 ];
@@ -491,6 +654,10 @@ export function visiblePageCards(page: DashboardPage, scope: DashboardScope): Da
   });
 }
 
+export function resolveDashboardPage<T extends { page: DashboardPage }>(pages: readonly T[], activePageId: string | null): T | null {
+  return pages.find((item) => item.page.id === activePageId) ?? pages[0] ?? null;
+}
+
 export function splitRows(cards: readonly DashboardCard[], compact: boolean): DashboardCard[][] {
   if (compact) return cards.map((instance) => [instance]);
   const rows: DashboardCard[][] = [];
@@ -531,16 +698,28 @@ export function removeCard(config: DashboardConfig, pageId: string, iid: string)
   return updatePage(config, pageId, (page) => markEdited({ ...page, cards: page.cards.filter((instance) => instance.iid !== iid) }));
 }
 
+type LayoutSlot = Pick<DashboardCard, "iid" | "span">;
+export type CardAdjustment = -1 | 1 | "span";
+
+function adjustLayout<T extends LayoutSlot>(cards: T[], iid: string, change: CardAdjustment): T[] {
+  const index = cards.findIndex((card) => card.iid === iid);
+  if (index < 0) return cards;
+  if (change === "span") {
+    return cards.map((card) => card.iid === iid ? { ...card, span: card.span === "full" ? "half" : "full" } : card);
+  }
+  const target = index + change;
+  if (target < 0 || target >= cards.length) return cards;
+  const next = [...cards];
+  const [item] = next.splice(index, 1);
+  if (!item) return cards;
+  next.splice(target, 0, item);
+  return next;
+}
+
 export function moveCard(config: DashboardConfig, pageId: string, iid: string, delta: -1 | 1): DashboardConfig {
   return updatePage(config, pageId, (page) => {
-    const index = page.cards.findIndex((instance) => instance.iid === iid);
-    const target = index + delta;
-    if (index < 0 || target < 0 || target >= page.cards.length) return page;
-    const cards = [...page.cards];
-    const [item] = cards.splice(index, 1);
-    if (!item) return page;
-    cards.splice(target, 0, item);
-    return markEdited({ ...page, cards });
+    const cards = adjustLayout(page.cards, iid, delta);
+    return cards === page.cards ? page : markEdited({ ...page, cards });
   });
 }
 
@@ -554,12 +733,115 @@ export function toggleCardHidden(config: DashboardConfig, pageId: string, iid: s
 }
 
 export function toggleCardSpan(config: DashboardConfig, pageId: string, iid: string): DashboardConfig {
-  return updatePage(config, pageId, (page) =>
-    markEdited({
-      ...page,
-      cards: page.cards.map((instance) => (instance.iid === iid ? { ...instance, span: instance.span === "full" ? "half" : "full" } : instance)),
-    }),
-  );
+  return updatePage(config, pageId, (page) => markEdited({ ...page, cards: adjustLayout(page.cards, iid, "span") }));
+}
+
+export interface TrialHost {
+  hostId: string;
+  paseo: object;
+  queryClient: object;
+}
+
+export type ScreenExit =
+  | { kind: "settings" }
+  | { kind: "agent"; agentId: NonNullable<Extract<UsageQueryInput, { kind: "view" }>["agent"]> };
+
+export type TrialIntent = ScreenExit | { kind: "page"; pageId: string } | { kind: "cancel" };
+
+export interface LayoutTrial {
+  owner: TrialHost;
+  baseline: string;
+  slots: LayoutSlot[];
+  preview: boolean;
+  leaving: TrialIntent | null;
+}
+
+function layoutBaseline(page: DashboardPage) {
+  return JSON.stringify([page.id, page.builtin, !!page.customized, page.name ?? "", page.cards.map(
+    ({ iid, card, span, hidden }) => [iid, card, span, !!hidden],
+  )]);
+}
+
+export function startLayoutTrial(host: TrialHost, page: DashboardPage, canEdit: boolean): LayoutTrial | null {
+  if (!canEdit || page.hidden) return null;
+  const slots = visiblePageCards(page, "aggregate").map(({ iid, span }) => ({ iid, span }));
+  if (!slots.length) return null;
+  return { owner: { ...host }, baseline: layoutBaseline(page), slots, preview: false, leaving: null };
+}
+
+export function currentLayoutTrial(trial: LayoutTrial | null, host: TrialHost, page: DashboardPage | null, canEdit: boolean) {
+  if (!trial || !canEdit || !page || page.hidden) return null;
+  const { owner } = trial;
+  return owner.hostId === host.hostId && owner.paseo === host.paseo && owner.queryClient === host.queryClient
+    && trial.baseline === layoutBaseline(page) ? trial : null;
+}
+
+export function projectTrialCards(cards: DashboardCard[], trial: LayoutTrial | null): DashboardCard[] {
+  if (!trial || trial.slots.length !== cards.length) return cards;
+  const byId = new Map(cards.map((card) => [card.iid, card]));
+  const projected: DashboardCard[] = [];
+  for (const { iid, span } of trial.slots) {
+    const card = byId.get(iid);
+    if (!card || card.hidden) return cards;
+    projected.push({ ...card, span });
+  }
+  return projected;
+}
+
+export type TrialAction =
+  | { type: "adjust"; iid: string; change: CardAdjustment }
+  | { type: "preview" | "back" };
+
+export function updateLayoutTrial(trial: LayoutTrial, action: TrialAction): LayoutTrial {
+  if (trial.leaving) return trial;
+  if (action.type !== "adjust") return { ...trial, preview: action.type === "preview" };
+  if (trial.preview) return trial;
+  const slots = adjustLayout(trial.slots, action.iid, action.change);
+  return slots === trial.slots ? trial : { ...trial, slots };
+}
+
+interface TrialExitContext {
+  host: TrialHost;
+  page: DashboardPage | null;
+  canEdit: boolean;
+  cards: readonly DashboardCard[];
+  pages: readonly { page: DashboardPage }[];
+  availableAgents: readonly { id: string }[];
+}
+
+export type TrialExitAction =
+  | { type: "leave"; intent: TrialIntent }
+  | { type: "continue" | "discard"; confirmation: LayoutTrial };
+
+export function trialTargetAvailable(intent: TrialIntent, context: TrialExitContext) {
+  if (intent.kind === "agent") return context.availableAgents.some(({ id }) => id === intent.agentId);
+  if (intent.kind === "page") {
+    return intent.pageId !== context.page?.id && context.pages.some(({ page }) => page.id === intent.pageId && !page.hidden);
+  }
+  return true;
+}
+
+export function planTrialExit(trial: LayoutTrial | null, action: TrialExitAction, context: TrialExitContext) {
+  const { host, page, canEdit, cards } = context;
+  if (trial && !currentLayoutTrial(trial, host, page, canEdit)) return null;
+  let intent: TrialIntent;
+  if (action.type === "leave") {
+    intent = action.intent;
+    if (trial?.leaving || (!trial && intent.kind === "cancel") || !trialTargetAvailable(intent, context)) return null;
+    if (trial && trial.slots.some(({ iid, span }, index) => iid !== cards[index]?.iid || span !== cards[index]?.span)) {
+      return { trial: { ...trial, leaving: intent }, navigate: null };
+    }
+  } else {
+    if (!trial?.leaving || action.confirmation !== trial) return null;
+    intent = trial.leaving;
+    if (action.type === "continue" && (intent.kind === "page" || intent.kind === "cancel")) {
+      return { trial: { ...trial, preview: false, leaving: null }, navigate: null };
+    }
+    if (action.type === "continue" || !trialTargetAvailable(intent, context)) {
+      return { trial: { ...trial, leaving: null }, navigate: null };
+    }
+  }
+  return { trial: null, navigate: intent.kind === "cancel" ? null : intent };
 }
 
 export function addPage(config: DashboardConfig, name: string, fromPageId?: string): DashboardConfig {

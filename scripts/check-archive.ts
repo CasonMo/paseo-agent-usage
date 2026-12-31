@@ -1,5 +1,7 @@
+import "./test-isolation-gate.cjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scanAgy } from "../server/scan/agy";
@@ -15,6 +17,17 @@ import {
   saveState,
   type ScanState,
 } from "../server/scan/state";
+
+interface ArchiveSandbox {
+  root: string;
+  cacheDir: string;
+  env: NodeJS.ProcessEnv;
+}
+
+const { createArchiveSandbox, runArchiveCollector } = createRequire(import.meta.url)("./test-isolation-gate.cjs") as {
+  createArchiveSandbox(): ArchiveSandbox;
+  runArchiveCollector(bundle: string, sandbox: ArchiveSandbox, retention?: number): Promise<{ code: number; stdout: Buffer }>;
+};
 
 function claudeRow(options: {
   id: string;
@@ -354,7 +367,8 @@ async function checkArchiveRetentionPolicy(): Promise<void> {
 
 async function checkLegacyShrinkRecentDedupAndTransientEnoent(): Promise<void> {
   assert.equal(DEFAULT_ARCHIVE_RETENTION_DAYS, 0, "default archive retention must be unlimited (0)");
-  const root = await mkdtemp(join(tmpdir(), "agent-usage-archive-edge-"));
+  const sandbox = createArchiveSandbox();
+  const { root } = sandbox;
   const previousClaudeDir = process.env.CLAUDE_CONFIG_DIR;
   const previousCodexHome = process.env.CODEX_HOME;
   process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
@@ -436,10 +450,6 @@ async function checkLegacyShrinkRecentDedupAndTransientEnoent(): Promise<void> {
     assert.equal(transientState.recent.claude?.filter((item) => item.s === "sess-transient").length, 1);
 
     // 4. Remote collector bundle must honor --archive-retention-days
-    const { execFile } = await import("node:child_process");
-    const { promisify } = await import("node:util");
-    const execFileAsync = promisify(execFile);
-    const collectorCache = join(root, "collector-cache");
     const oldCollectorPath = join(projectDir, "sess-collector-old.jsonl");
     const old120Iso = new Date(now - 120 * 86_400_000).toISOString();
     await rm(movedPath);
@@ -449,12 +459,9 @@ async function checkLegacyShrinkRecentDedupAndTransientEnoent(): Promise<void> {
     );
     const collectorBundle = join(process.cwd(), "server", "remote", "collector.bundle.js");
     const runCollector = async (retentionArg?: number) => {
-      const args = [collectorBundle, "--cache-dir", collectorCache];
-      if (retentionArg !== undefined) args.push("--archive-retention-days", String(retentionArg));
-      const { stdout } = await execFileAsync(process.execPath, args, {
-        env: { ...process.env, HOME: root, CODEX_HOME: join(root, "empty-codex"), CODEBUDDY_CONFIG_DIR: join(root, "empty-cb"), PI_CODING_AGENT_DIR: join(root, "empty-pi"), XDG_DATA_HOME: join(root, "empty-xdg") },
-      });
-      return JSON.parse(stdout) as { buckets: Record<string, unknown>; sessions: Record<string, unknown> };
+      const { code, stdout } = await runArchiveCollector(collectorBundle, sandbox, retentionArg);
+      assert.equal(code, 0, "archive collector must exit cleanly");
+      return JSON.parse(stdout.toString("utf8")) as { buckets: Record<string, unknown>; sessions: Record<string, unknown> };
     };
     const firstCol = await runCollector(0);
     assert.ok(firstCol.sessions["claude\u0001sess-col-old"]);
@@ -480,7 +487,6 @@ async function main(): Promise<void> {
   console.log("archive checks passed");
 }
 
-void main().catch((error: unknown) => {
-  console.error(error);
+void main().catch(() => {
   process.exitCode = 1;
 });

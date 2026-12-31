@@ -1,20 +1,23 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { normalizeModelId } from "../shared/pricing";
 import { AGENT_IDS, AGENT_LABELS, DEFAULT_ARCHIVE_RETENTION_DAYS, customModelPriceSchema, dashboardConfigSchema } from "../shared/usage";
-import type { CustomModelPriceConfig, UsageAgentReport, UsageAgentSetItem, UsageAgentToggle, UsageGranularity, UsageHostForm, UsageHostListItem, UsagePrefs, UsageRangeKey, UsageReport } from "../shared/usage";
-import { buildAgentReport, buildReport, type HostView } from "./report";
+import type { CustomModelPriceConfig, UsageAgentReport, UsageAgentSetItem, UsageAgentToggle, UsageGranularity, UsageHostForm, UsageHostListItem, UsageOrigin, UsagePart, UsagePrefs, UsageQueryInput, UsageQueryOutput, UsageRangeKey, UsageReport, UsageViewData, UsageViewResult } from "../shared/usage";
+import { buildAgentReport, buildReport, buildUsageQuery, type HostView, type ScanInfo } from "./report";
 import { setServerLocale, st } from "./i18n";
-import { applyHostForms, readHostsFile, writeHostsFile } from "./remote/hosts-file";
-import { pullHost, testHost, type HostConfig } from "./remote/ssh";
+import { UsageQueryCache, queryFreshnessDeadline, type QueryScopeKey } from "./query/cache";
+import { applyHostForms, readHostsFile, serializeHostsFile } from "./remote/hosts-file";
+import { pullHost, testHost, verifyHostCache, type HostConfig } from "./remote/ssh";
 import { AGY } from "./scan/agy";
 import { scanAll } from "./scan/scanner";
-import { emptyState, loadState, pluginDataDir, pruneArchivedHistory, sanitizeBuckets as sanitizeStateBuckets, sanitizeSessions as sanitizeStateSessions, saveState, type CallRecord, type RemoteHostState, type ScanState } from "./scan/state";
+import { emptyState, pluginDataDir, pruneArchivedHistory, pruneSessions, sanitizeBuckets as sanitizeStateBuckets, sanitizeSessions as sanitizeStateSessions, type CallRecord, type RemoteHostState, type ScanState } from "./scan/state";
+import { openStateStore, remoteIdentityForHost, StorageError, type RemoteVerifyInfo, type StateStore, type StoreBatch, type WriteFence } from "./scan/storage";
 import { num } from "./scan/util";
 
 export interface UsageService {
   report(range: UsageRangeKey, origin?: string, custom?: { from?: string; to?: string }, granularity?: UsageGranularity): Promise<UsageReport>;
   agentReport(agent: string, range: UsageRangeKey, origin?: string, custom?: { from?: string; to?: string }, granularity?: UsageGranularity): Promise<UsageAgentReport>;
+  query(input: UsageQueryInput): Promise<UsageQueryOutput>;
   agentsGet(): Promise<{ agents: UsageAgentToggle[] }>;
   agentsSet(agents: UsageAgentSetItem[]): Promise<{ saved: boolean; error: string | null }>;
   prefsGet(locale?: "zh" | "en"): Promise<UsagePrefs>;
@@ -24,7 +27,7 @@ export interface UsageService {
   hostsSet(forms: UsageHostForm[]): Promise<{ saved: boolean; error: string | null }>;
   hostTest(form: UsageHostForm): Promise<{ ok: boolean; detail: string }>;
   markDirty(): void;
-  stop(): void;
+  stop(): Promise<void>;
 }
 
 interface Projection {
@@ -33,6 +36,81 @@ interface Projection {
   buckets?: unknown;
   sessions?: unknown;
   recent?: unknown;
+  commit?: unknown;
+}
+
+interface ProjectionCommit {
+  generation: string;
+  seq: number;
+  batchId: string;
+  op: string | null;
+  stateBytes: number;
+  stateSha256: string;
+  targetId: string;
+}
+
+function parseProjectionCommit(raw: unknown): ProjectionCommit | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.generation !== "string" ||
+    !record.generation ||
+    typeof record.seq !== "number" ||
+    !Number.isInteger(record.seq) ||
+    record.seq < 0 ||
+    typeof record.batchId !== "string" ||
+    !record.batchId ||
+    (record.op !== null && typeof record.op !== "string") ||
+    typeof record.stateBytes !== "number" ||
+    typeof record.stateSha256 !== "string" ||
+    typeof record.targetId !== "string" ||
+    !record.targetId
+  ) {
+    return null;
+  }
+  return {
+    generation: record.generation,
+    seq: record.seq,
+    batchId: record.batchId,
+    op: record.op as string | null,
+    stateBytes: record.stateBytes,
+    stateSha256: record.stateSha256,
+    targetId: record.targetId,
+  };
+}
+
+function isValidProjection(projection: Projection | null): projection is Projection {
+  if (!projection) return false;
+  if (!projection.buckets || typeof projection.buckets !== "object" || Array.isArray(projection.buckets)) return false;
+  if (!projection.sessions || typeof projection.sessions !== "object" || Array.isArray(projection.sessions)) return false;
+  if (!projection.recent || typeof projection.recent !== "object" || Array.isArray(projection.recent)) return false;
+  return parseProjectionCommit(projection.commit) !== null;
+}
+
+function parseRemoteVerify(raw: Record<string, unknown>): RemoteVerifyInfo | null {
+  if (typeof raw.targetId !== "string") return null;
+  if (typeof raw.verified !== "boolean" || typeof raw.hasState !== "boolean" || typeof raw.fresh !== "boolean") return null;
+  if (raw.generation !== null && typeof raw.generation !== "string") return null;
+  if (typeof raw.seq !== "number" || !Number.isFinite(raw.seq)) return null;
+  if (raw.lastOp !== null && typeof raw.lastOp !== "string") return null;
+  if (typeof raw.stateBytes !== "number") return null;
+  if (raw.stateSha256 !== null && typeof raw.stateSha256 !== "string") return null;
+  if (typeof raw.pending !== "boolean") return null;
+  if (raw.error !== null && typeof raw.error !== "string") return null;
+  return {
+    targetId: raw.targetId,
+    remoteTargetId: raw.targetId,
+    verified: raw.verified,
+    hasState: raw.hasState,
+    fresh: raw.fresh,
+    generation: raw.generation,
+    seq: raw.seq,
+    lastOp: raw.lastOp,
+    stateBytes: raw.stateBytes,
+    stateSha256: raw.stateSha256,
+    pending: raw.pending,
+    errorCode: raw.error as RemoteVerifyInfo["errorCode"],
+  };
 }
 
 const HOST_MIN_INTERVAL_MS = 10 * 60 * 1000;
@@ -156,14 +234,25 @@ function parseProjection(text: string): Projection | null {
   }
 }
 
-export function createUsageService(): UsageService {
-  const dir = pluginDataDir();
+export interface UsageServiceOptions {
+  fence?: WriteFence;
+  dir?: string;
+}
+
+export function createUsageService(options: UsageServiceOptions = {}): UsageService {
+  const dir = options.dir ?? pluginDataDir();
   let state: ScanState = emptyState();
+  let store: StateStore | null = null;
+  let storageMode: "read-write" | "read-only" | "unavailable" = "unavailable";
+  let storageError: Error | null = null;
+  let lastCommittedJson = JSON.stringify(emptyState());
+  let mutationChain: Promise<void> = Promise.resolve();
   let scanning = false;
   let dirty = false;
   let stopped = false;
   let done = 0;
   let total = 0;
+  const tasks = new Set<Promise<unknown>>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let prefs: UsagePrefs = defaultPrefs();
@@ -172,17 +261,114 @@ export function createUsageService(): UsageService {
   let prefsWrite: Promise<void> = Promise.resolve();
   let hostConfigs: HostConfig[] = [];
   let hostConfigsAt = 0;
+  let hostConfigGeneration = 0;
+  let hostDisplaySignature = "[]";
   let agentsConfig: Record<string, boolean> = defaultAgentsConfig();
   let agentsConfigAt = 0;
   const pullingHosts = new Set<string>();
+  const queryCache = new UsageQueryCache();
 
-  const loaded = loadState(dir)
-    .then((loadedState) => {
-      state = loadedState;
-    })
-    .catch((error) => {
-      console.error("[agent-usage] state load failed", error);
-    });
+  function invalidateQueryCache(): void {
+    queryCache.invalidate();
+  }
+
+  function setHostConfigs(next: HostConfig[]): void {
+    const previous = JSON.stringify(hostConfigs);
+    hostConfigs = next;
+    hostConfigsAt = Date.now();
+    if (JSON.stringify(next) !== previous) hostConfigGeneration += 1;
+    const signature = JSON.stringify(next.filter((host) => host.enabled).map((host) => host.name));
+    if (signature !== hostDisplaySignature) {
+      hostDisplaySignature = signature;
+      invalidateQueryCache();
+    }
+  }
+
+  function track<T>(task: Promise<T>): Promise<T> {
+    tasks.add(task);
+    void task.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => tasks.delete(task));
+    return task;
+  }
+
+  const loaded = (async () => {
+    try {
+      const opened = await openStateStore(dir, { kind: "local", fence: options.fence, adoptWithoutFence: true });
+      store = opened.store;
+      storageMode = opened.mode;
+      storageError = opened.error ? (opened.error as Error) : null;
+      if (opened.state) {
+        state = opened.state;
+        if (opened.mode === "read-only") {
+          state = {
+            ...state,
+            meta: {
+              ...state.meta,
+              scanError: state.meta.scanError ?? st("只读模式：未取得写入隔离", "Read-only: write isolation is not established"),
+            },
+          };
+        }
+      } else {
+        state = emptyState();
+        if (opened.error) state.meta.scanError = opened.error.message;
+      }
+    } catch (error) {
+      storageMode = "unavailable";
+      storageError = error instanceof Error ? error : new Error("Storage unavailable");
+      state = emptyState();
+      state.meta.scanError = storageError.message;
+    }
+    lastCommittedJson = JSON.stringify(state);
+    if (storageMode === "unavailable") {
+      console.error("[agent-usage] storage unavailable:", storageError instanceof StorageError ? storageError.code : "read");
+    }
+  })();
+
+  function writable(): boolean {
+    return !stopped && Boolean(store) && storageMode === "read-write" && Boolean(store?.writable());
+  }
+
+  function ensureAvailable(): void {
+    if (storageMode === "unavailable") throw storageError ?? new StorageError("unavailable");
+  }
+
+  function errorText(): string {
+    const message = storageError instanceof Error ? storageError.message : st("存储写入失败", "Storage write failed");
+    return st("保存失败：", "Save failed: ") + message;
+  }
+
+  function withMutation<T>(task: () => Promise<T>): Promise<T> {
+    const result = mutationChain.then(task, task);
+    mutationChain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  function restoreState(json: string): void {
+    const restored = JSON.parse(json) as ScanState;
+    for (const key of Object.keys(state)) delete (state as unknown as Record<string, unknown>)[key];
+    Object.assign(state, restored);
+  }
+
+  async function commitBatch(batch: StoreBatch): Promise<boolean> {
+    await loaded;
+    if (!writable() || !store) return false;
+    try {
+      await store.commit({ ...batch, op: batch.op ?? null });
+      if (batch.stateJson !== undefined) lastCommittedJson = batch.stateJson;
+      return true;
+    } catch (error) {
+      storageError = error instanceof Error ? error : new Error("Storage write failed");
+      if (store.mode !== "read-write") storageMode = store.mode;
+      restoreState(lastCommittedJson);
+      console.error("[agent-usage] storage commit failed:", error instanceof StorageError ? error.code : "write");
+      return false;
+    }
+  }
 
   async function refreshAgentsConfig(force: boolean): Promise<Record<string, boolean>> {
     if (!force && Date.now() - agentsConfigAt < 60_000) return agentsConfig;
@@ -202,14 +388,6 @@ export function createUsageService(): UsageService {
 
   function enabledHarnesses(): ReadonlySet<string> {
     return new Set(AGENT_ORDER.filter((id) => agentsConfig[id] !== false));
-  }
-
-  async function writeAgentsConfig(config: Record<string, boolean>): Promise<void> {
-    await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
-    const file = join(dir, AGENTS_FILE);
-    const temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
-    await writeFile(temporary, JSON.stringify(config, null, 2), { mode: 0o600 });
-    await rename(temporary, file);
   }
 
   async function refreshPrefs(force: boolean): Promise<UsagePrefs> {
@@ -236,14 +414,6 @@ export function createUsageService(): UsageService {
     scheduleRefreshTimer();
   }
 
-  async function writePrefs(next: UsagePrefs): Promise<void> {
-    await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
-    const file = join(dir, PREFS_FILE);
-    const temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
-    await writeFile(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
-    await rename(temporary, file);
-  }
-
   function enqueuePrefsWrite<T>(task: () => Promise<T>): Promise<T> {
     const result = prefsWrite.then(task, task);
     prefsWrite = result.then(
@@ -263,26 +433,42 @@ export function createUsageService(): UsageService {
   function prefsSet(next: UsagePrefs): Promise<{ saved: boolean; error: string | null }> {
     return enqueuePrefsWrite(async () => {
       await loaded;
+      if (!writable()) return { saved: false, error: errorText() };
       await refreshPrefs(false);
-      const sanitized = sanitizePrefs(next);
-      // Dismissal is permanent for this installation: an older client or a stale
-      // settings snapshot must not bring the banner back.
-      if (prefs.coCreateDismissed) sanitized.coCreateDismissed = true;
-      try {
-        await writePrefs(sanitized);
-      } catch (error) {
-        return { saved: false, error: st("保存失败：", "Save failed: ") + (error instanceof Error ? error.message : String(error)) };
+      const result = await withMutation(async () => {
+        const sanitized = sanitizePrefs(next);
+        // Dismissal is permanent for this installation: an older client or a stale
+        // settings snapshot must not bring the banner back.
+        if (prefs.coCreateDismissed) sanitized.coCreateDismissed = true;
+        const previousRetention = prefs.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS;
+        const nextRetention = sanitized.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS;
+        const shorten = nextRetention > 0 && (previousRetention === 0 || nextRetention < previousRetention);
+        const saved = await commitBatch({
+          prefs: sanitized,
+          stateJson: lastCommittedJson,
+          ...(shorten ? { backup: true } : {}),
+        });
+        if (!saved) return { saved: false, error: errorText(), shorten: false, nextRetention: 0 };
+        prefs = sanitized;
+        prefsAt = Date.now();
+        applyPrefs();
+        invalidateQueryCache();
+        return { saved: true, error: null, shorten, nextRetention };
+      });
+      if (result.saved && result.shorten && result.nextRetention) {
+        if (scanning) {
+          dirty = true;
+        } else {
+          await withMutation(async () => {
+            const latest = prefs.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS;
+            pruneArchivedHistory(state, latest || result.nextRetention!);
+            pruneSessions(state.sessions);
+            for (const host of Object.values(state.hosts ?? {})) if (host?.sessions) pruneSessions(host.sessions);
+            await commitBatch({ stateJson: JSON.stringify(state), backup: true });
+          });
+        }
       }
-      const previousRetention = prefs.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS;
-      prefs = sanitized;
-      prefsAt = Date.now();
-      applyPrefs();
-      const nextRetention = prefs.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS;
-      if (nextRetention > 0 && (previousRetention === 0 || nextRetention < previousRetention)) {
-        pruneArchivedHistory(state, nextRetention);
-        void saveState(dir, state).catch(() => {});
-      }
-      return { saved: true, error: null };
+      return { saved: result.saved, error: result.error };
     });
   }
 
@@ -303,16 +489,15 @@ export function createUsageService(): UsageService {
     refreshTimer = setInterval(() => {
       if (stopped) return;
       dirty = true; // bypass the freshness gate so the tick always rescans
-      void startScan(false);
-      void pullHosts(false);
+      void track(startScan(false));
+      if (writable()) void track(pullHosts(false));
     }, intervalMs);
     refreshTimer.unref?.();
   }
 
   async function refreshHostConfigs(force: boolean): Promise<HostConfig[]> {
     if (!force && Date.now() - hostConfigsAt < 60_000) return hostConfigs;
-    hostConfigsAt = Date.now();
-    hostConfigs = await readHostsFile(dir);
+    setHostConfigs(await readHostsFile(dir));
     return hostConfigs;
   }
 
@@ -322,14 +507,21 @@ export function createUsageService(): UsageService {
       .map((host) => {
         const entry = state.hosts[host.name];
         const status: HostView["status"] = pullingHosts.has(host.name) ? "pulling" : !entry ? "never" : entry.lastError ? "error" : "ok";
-        return { name: host.name, target: host.target, status, lastPullAt: entry?.lastPullAt ?? null, lastError: entry?.lastError ?? null };
+        return {
+          name: host.name,
+          target: host.target,
+          status,
+          lastPullAt: entry?.lastPullAt ?? null,
+          lastError: entry?.lastError ? st("远端拉取未成功", "Remote pull did not succeed") : null,
+        };
       });
   }
 
   async function pullHosts(force: boolean): Promise<void> {
     await loaded;
+    if (!writable()) return;
     await refreshPrefs(false);
-    if (stopped) return;
+    if (stopped || !writable()) return;
     const retentionDays = prefs.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS;
     const configs = (await refreshHostConfigs(true)).filter((host) => host.enabled);
     if (configs.length === 0) return;
@@ -344,27 +536,77 @@ export function createUsageService(): UsageService {
     for (const host of due) pullingHosts.add(host.name);
     try {
       for (const host of due) {
-        if (stopped) return;
+        if (stopped || !writable() || !store) return;
+        const op = `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        const identity = remoteIdentityForHost(host);
+        let unsettled = false;
+        try {
+          const ledger = await store.remoteState(identity);
+          unsettled = Boolean(ledger && (ledger.state === "unknown" || ledger.pending));
+        } catch {
+          unsettled = true;
+        }
+        if (unsettled) {
+          const verified = await verifyHostCache(host, dir);
+          const info = verified.ok && verified.verify ? parseRemoteVerify(verified.verify) : null;
+          if (info) {
+            const settled = await withMutation(async () => {
+              if (!store || !writable()) return null;
+              try {
+                return await store.settleRemote(identity, info);
+              } catch {
+                return null;
+              }
+            });
+            if (settled && settled.outcome !== "unknown") {
+              console.log(`[agent-usage] host ${host.name} remote write state verified (${settled.outcome}); pull deferred`);
+            }
+          }
+          void verified;
+          continue;
+        }
+        try {
+          await store.beginRemote(identity, op, host.name);
+        } catch (error) {
+          console.warn(`[agent-usage] host ${host.name} pull blocked:`, error instanceof StorageError ? error.code : "remote");
+          await withMutation(() =>
+            commitHostError(host, st("远端写入状态未知，等待只读核验", "Remote write state is unknown; read-only verification required")),
+          );
+          continue;
+        }
+        const startedGeneration = hostConfigGeneration;
+        const startedIdentity = JSON.stringify(identity);
         console.log(`[agent-usage] pulling host ${host.name} (${host.target})`);
-        const result = await pullHost(host, dir, retentionDays);
-        const existing = state.hosts[host.name];
-        const base: RemoteHostState = existing ?? {
-          target: host.target,
-          buckets: {},
-          recent: {},
-          sessions: {},
-          lastPullAt: null,
-          lastAttemptAt: null,
-          lastError: null,
-          node: null,
-          generatedAt: null,
-        };
-        if (result.ok) {
-          const projection = parseProjection(result.stdout);
-          if (!projection) {
-            state.hosts[host.name] = { ...base, target: host.target, lastError: st("远端返回内容无法解析", "Remote projection could not be parsed") };
-            console.warn(`[agent-usage] host ${host.name} returned an unparsable projection`);
+        const result = await pullHost(host, dir, retentionDays, { op });
+        await withMutation(async () => {
+          if (!store || !writable()) return;
+          const currentHost = hostConfigs.find((item) => item.name === host.name);
+          const configStillMatches =
+            hostConfigGeneration === startedGeneration &&
+            currentHost !== undefined &&
+            JSON.stringify(remoteIdentityForHost(currentHost)) === startedIdentity;
+          const projection = result.ok ? parseProjection(result.stdout) : null;
+          const commit = projection ? parseProjectionCommit(projection.commit) : null;
+          if (!configStillMatches) {
+            try {
+              await store.completeRemote(identity, { ok: false, op, commit: null });
+            } catch {}
+            console.warn(`[agent-usage] host ${host.name} late response rejected after config change`);
+            return;
+          }
+          let resolution: "no-new" | "has-new" | "unknown" = "unknown";
+          if (result.ok && isValidProjection(projection) && commit) {
+            try {
+              resolution = (await store.completeRemote(identity, { ok: true, op, commit })).outcome;
+            } catch {
+              resolution = "unknown";
+            }
           } else {
+            try {
+              await store.completeRemote(identity, { ok: false, op, commit: null });
+            } catch {}
+          }
+          if (resolution !== "unknown" && result.ok && isValidProjection(projection)) {
             const next: RemoteHostState = {
               target: host.target,
               buckets: sanitizeStateBuckets(projection.buckets),
@@ -376,26 +618,56 @@ export function createUsageService(): UsageService {
               node: typeof projection.node === "string" ? projection.node : null,
               generatedAt: typeof projection.generatedAt === "number" ? projection.generatedAt : null,
             };
-            state.hosts[host.name] = next;
-            console.log(`[agent-usage] host ${host.name} pulled: ${Object.keys(next.buckets).length} buckets, ${Object.keys(next.recent).length} agents`);
+            if (!(await commitHostEntry(host.name, next))) {
+              console.warn(`[agent-usage] host ${host.name} projection was not persisted`);
+            } else {
+              console.log(`[agent-usage] host ${host.name} pulled: ${Object.keys(next.buckets).length} buckets, ${Object.keys(next.recent).length} agents`);
+            }
+          } else {
+            const message = result.ok
+              ? st("远端提交凭证不匹配，已保留旧投影", "Remote commit receipt did not match; keeping previous projection")
+              : st("拉取失败，已保留旧投影", "Pull failed; keeping previous projection");
+            await commitHostError(host, message);
+            console.warn(`[agent-usage] host ${host.name} pull not accepted`);
           }
-        } else {
-          state.hosts[host.name] = { ...base, target: host.target, lastAttemptAt: Date.now(), lastError: result.error ?? st("拉取失败", "Pull failed") };
-          console.warn(`[agent-usage] host ${host.name} pull failed: ${result.error ?? "unknown"}`);
-        }
-        await saveState(dir, state).catch((error) => console.error("[agent-usage] state save failed", error));
+          invalidateQueryCache();
+        });
       }
     } finally {
       for (const host of due) pullingHosts.delete(host.name);
     }
   }
 
+  async function commitHostEntry(name: string, entry: RemoteHostState): Promise<boolean> {
+    const candidate: ScanState = { ...state, hosts: { ...state.hosts, [name]: entry } };
+    const json = JSON.stringify(candidate);
+    const ok = await commitBatch({ stateJson: json });
+    if (ok) state.hosts[name] = entry;
+    return ok;
+  }
+
+  async function commitHostError(host: HostConfig, message: string): Promise<void> {
+    const existing = state.hosts[host.name];
+    const base: RemoteHostState = existing ?? {
+      target: host.target,
+      buckets: {},
+      recent: {},
+      sessions: {},
+      lastPullAt: null,
+      lastAttemptAt: null,
+      lastError: null,
+      node: null,
+      generatedAt: null,
+    };
+    await commitHostEntry(host.name, { ...base, target: host.target, lastAttemptAt: Date.now(), lastError: message });
+  }
+
   async function startScan(force: boolean): Promise<boolean> {
     await loaded;
-    if (stopped || scanning) return false;
+    if (stopped || scanning || !writable()) return false;
     await refreshAgentsConfig(true);
     await refreshPrefs(false);
-    if (stopped || scanning) return false;
+    if (stopped || scanning || !writable()) return false;
     const age = state.meta.lastScanAt ? Date.now() - state.meta.lastScanAt : Number.POSITIVE_INFINITY;
     // A version 13 cache may be fresh and still predate the agy scanner.
     const needsAgyScan = agentsConfig[AGY] !== false && state.recent[AGY] === undefined;
@@ -404,9 +676,11 @@ export function createUsageService(): UsageService {
     dirty = false;
     done = 0;
     total = 0;
+    invalidateQueryCache();
     console.log(`[agent-usage] scan started${force ? " (manual)" : ""} [${[...enabledHarnesses()].join(",")}]`);
-    void (async () => {
+    void track((async () => {
       const startedAt = Date.now();
+      let finished = false;
       try {
         await scanAll(
           state,
@@ -416,44 +690,65 @@ export function createUsageService(): UsageService {
               done = doneCount;
               total = totalCount;
             },
-            onCheckpoint: () => {
-              void saveState(dir, state).catch(() => {});
+            onCheckpoint: async () => {
+              if (stopped || !writable()) return;
+              await withMutation(async () => {
+                if (stopped || !writable()) return;
+                const ok = await commitBatch({ stateJson: JSON.stringify(state) });
+                if (!ok) throw storageError ?? new StorageError("write");
+              });
             },
           },
           enabledHarnesses(),
           { archiveRetentionDays: prefs.archiveRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS },
         );
-        state.meta.lastScanAt = Date.now();
-        state.meta.scanError = null;
+        const completed = !stopped;
+        if (!completed || stopped) {
+          restoreState(lastCommittedJson);
+          console.warn("[agent-usage] scan cancelled without saving");
+          return;
+        }
+        await withMutation(async () => {
+          pruneSessions(state.sessions);
+          for (const host of Object.values(state.hosts ?? {})) if (host?.sessions) pruneSessions(host.sessions);
+          state.meta.lastScanAt = Date.now();
+          state.meta.scanError = null;
+          const ok = await commitBatch({ stateJson: JSON.stringify(state) });
+          if (!ok) throw storageError ?? new StorageError("write");
+        });
+        finished = true;
         console.log(`[agent-usage] scan finished in ${Math.round((Date.now() - startedAt) / 1000)}s (${Object.keys(state.buckets).length} buckets)`);
       } catch (error) {
-        state.meta.scanError = error instanceof Error ? error.message : String(error);
-        console.error("[agent-usage] scan failed", error);
+        restoreState(lastCommittedJson);
+        console.error("[agent-usage] scan failed:", error instanceof StorageError ? error.code : "scan error");
       } finally {
         scanning = false;
-        await saveState(dir, state).catch((error) => console.error("[agent-usage] state save failed", error));
-        if (!stopped) void pullHosts(false);
+        invalidateQueryCache();
+        if (finished && !stopped && writable()) void track(pullHosts(false));
       }
-    })();
+    })());
     return true;
   }
 
   function schedule(delayMs: number): void {
-    if (timer || stopped) return;
+    if (timer || stopped || !writable()) return;
     timer = setTimeout(() => {
       timer = null;
-      void startScan(false);
+      void track(startScan(false));
     }, delayMs);
     timer.unref?.();
   }
 
   async function report(range: UsageRangeKey, origin?: string, custom?: { from?: string; to?: string }, granularity?: UsageGranularity): Promise<UsageReport> {
     await loaded;
+    ensureAvailable();
     await refreshHostConfigs(false);
     await refreshAgentsConfig(false);
     await refreshPrefs(false);
-    if (!state.meta.lastScanAt && !scanning) schedule(0);
-    else if (dirty && !scanning) schedule(2_000);
+    if (writable()) {
+      if (!state.meta.lastScanAt && !scanning) schedule(0);
+      else if (dirty && !scanning) schedule(2_000);
+    }
     return buildReport(
       state,
       range,
@@ -469,9 +764,10 @@ export function createUsageService(): UsageService {
 
   async function agentReport(agent: string, range: UsageRangeKey, origin?: string, custom?: { from?: string; to?: string }, granularity?: UsageGranularity): Promise<UsageAgentReport> {
     await loaded;
+    ensureAvailable();
     await refreshAgentsConfig(false);
     await refreshPrefs(false);
-    if (dirty && !scanning) schedule(2_000);
+    if (writable() && dirty && !scanning) schedule(2_000);
     return buildAgentReport(
       state,
       agent,
@@ -484,11 +780,175 @@ export function createUsageService(): UsageService {
     );
   }
 
+  type ViewQueryInput = Extract<UsageQueryInput, { kind: "view" }>;
+
+  interface CachedToolbar {
+    firstDay: string | null;
+    agent?: string;
+    label?: string;
+    availableAgents: UsageViewResult["availableAgents"];
+    origins: UsageOrigin[];
+    todayDay: boolean;
+    todayTokens?: number;
+  }
+
+  function normalizeViewInput(input: ViewQueryInput): ViewQueryInput {
+    if (input.range === "custom" && input.from !== undefined && input.to !== undefined && input.from > input.to) {
+      return { ...input, from: input.to, to: input.from };
+    }
+    return input;
+  }
+
+  function scopeBaseKey(input: Pick<QueryScopeKey, "range" | "origin" | "agent" | "from" | "to">, enabled: ReadonlySet<string>): string {
+    return queryCache.baseKey({
+      ...input,
+      enabled: AGENT_IDS.filter((id) => enabled.has(id)).join(","),
+      prices: JSON.stringify(prefs.customModelPrices ?? []),
+    });
+  }
+
+  function toolbarOf(result: UsageViewResult): CachedToolbar {
+    return {
+      firstDay: result.firstDay,
+      ...(result.agent !== undefined ? { agent: result.agent } : {}),
+      ...(result.label !== undefined ? { label: result.label } : {}),
+      availableAgents: result.availableAgents,
+      origins: result.origins,
+      todayDay: result.todayTokens !== undefined,
+      ...(result.todayTokens !== undefined ? { todayTokens: result.todayTokens } : {}),
+    };
+  }
+
+  function liveOrigins(origins: readonly UsageOrigin[], hosts: readonly HostView[]): UsageOrigin[] {
+    const hostById = new Map(hosts.map((host) => [host.name, host]));
+    return origins.map((origin) => {
+      if (origin.id === "local") return { ...origin, status: "ok" as const, lastPullAt: null, lastError: null };
+      const host = hostById.get(origin.id);
+      if (!host) return origin;
+      return { ...origin, status: host.status, lastPullAt: host.lastPullAt, lastError: host.lastError };
+    });
+  }
+
+  function assembleToolbarView(toolbar: CachedToolbar, data: UsageViewData, hosts: readonly HostView[], todayDay: boolean): UsageViewResult {
+    return {
+      kind: "view",
+      generatedAt: queryCache.now(),
+      scanning,
+      scanDone: Math.round(done),
+      scanTotal: Math.round(total),
+      scanError: state.meta.scanError,
+      firstDay: toolbar.firstDay,
+      ...(toolbar.agent !== undefined ? { agent: toolbar.agent } : {}),
+      ...(toolbar.label !== undefined ? { label: toolbar.label } : {}),
+      availableAgents: toolbar.availableAgents,
+      origins: liveOrigins(toolbar.origins, hosts),
+      ...(todayDay && toolbar.todayDay && toolbar.todayTokens !== undefined ? { todayTokens: toolbar.todayTokens } : {}),
+      data,
+    };
+  }
+
+  function buildViewWithCache(input: ViewQueryInput, requestedParts: readonly UsagePart[], deadline: number): UsageViewResult {
+    const viewInput = normalizeViewInput(input);
+    const parts = [...new Set(requestedParts)].sort();
+    const scan: ScanInfo = { scanning, done, total };
+    const hosts = hostViews();
+    const enabled = enabledHarnesses();
+    const prices = prefs.customModelPrices;
+    const call = (nextParts: UsagePart[]): UsageViewResult => {
+      const output = buildUsageQuery(state, { ...viewInput, parts: nextParts }, scan, hosts, enabled, prices);
+      if (output.kind !== "view") throw new Error("usage query returned an unexpected kind");
+      return output;
+    };
+    if (scanning) return call(parts);
+    const base = scopeBaseKey(viewInput, enabled);
+    const granularity = viewInput.granularity ?? "day";
+    const cached = new Map<UsagePart, unknown>();
+    const missing: UsagePart[] = [];
+    for (const part of parts) {
+      const hit = queryCache.read(base, part, granularity);
+      if (hit) cached.set(part, hit.value);
+      else missing.push(part);
+    }
+    const todayDay = viewInput.range === "today" && viewInput.origin === undefined && viewInput.agent === undefined && granularity === "day";
+    const toolbar = queryCache.readToolbar(base) as CachedToolbar | undefined;
+    const toolbarReady = toolbar !== undefined && (!todayDay || (toolbar.todayDay && toolbar.todayTokens !== undefined));
+    if (missing.length === 0 && toolbarReady) {
+      const data: Record<string, unknown> = {};
+      for (const part of parts) data[part] = cached.get(part);
+      return assembleToolbarView(toolbar, data as UsageViewData, hosts, todayDay);
+    }
+    const fresh = call(missing);
+    queryCache.writeToolbar(base, toolbarOf(fresh), deadline);
+    const data: Record<string, unknown> = {};
+    for (const part of parts) {
+      if (cached.has(part)) {
+        data[part] = cached.get(part);
+        continue;
+      }
+      if (!(part in fresh.data)) throw new Error(`usage query omitted requested part: ${part}`);
+      const value = (fresh.data as Record<string, unknown>)[part];
+      data[part] = value;
+      queryCache.write(base, part, granularity, value, deadline);
+    }
+    return { ...fresh, data: data as UsageViewData };
+  }
+
+  function queryToday(deadline: number): UsageQueryOutput {
+    const scan: ScanInfo = { scanning, done, total };
+    const hosts = hostViews();
+    const enabled = enabledHarnesses();
+    const prices = prefs.customModelPrices;
+    const base = scopeBaseKey({ range: "today" }, enabled);
+    const hit = scanning ? undefined : queryCache.readSlot(base, "today");
+    if (typeof hit === "number") return { kind: "today", totalTokens: hit, scanning };
+    const output = buildUsageQuery(state, { kind: "today" }, scan, hosts, enabled, prices);
+    if (output.kind !== "today") throw new Error("usage query returned an unexpected kind");
+    if (!scanning) queryCache.writeSlot(base, "today", output.totalTokens, deadline);
+    return { ...output, scanning };
+  }
+
+  function queryUnpriced(deadline: number): UsageQueryOutput {
+    const scan: ScanInfo = { scanning, done, total };
+    const hosts = hostViews();
+    const enabled = enabledHarnesses();
+    const prices = prefs.customModelPrices;
+    const base = scopeBaseKey({ range: "30d" }, enabled);
+    const hit = scanning ? undefined : queryCache.readSlot(base, "unpriced");
+    if (Array.isArray(hit)) return { kind: "unpriced", unpricedModels: hit as string[] };
+    const output = buildUsageQuery(state, { kind: "unpriced" }, scan, hosts, enabled, prices);
+    if (output.kind !== "unpriced") throw new Error("usage query returned an unexpected kind");
+    if (!scanning) queryCache.writeSlot(base, "unpriced", output.unpricedModels, deadline);
+    return output;
+  }
+
+  async function query(input: UsageQueryInput): Promise<UsageQueryOutput> {
+    await loaded;
+    ensureAvailable();
+    await refreshHostConfigs(false);
+    await refreshAgentsConfig(false);
+    await refreshPrefs(false);
+    if (writable()) {
+      if (!state.meta.lastScanAt && !scanning) schedule(0);
+      else if (dirty && !scanning) schedule(2_000);
+    }
+    const startedAt = Date.now();
+    const deadline = queryFreshnessDeadline(startedAt);
+    const remaining = deadline - startedAt;
+    const freshForMs = remaining < 10_000 ? Math.max(0, Math.min(10_000, Math.floor(remaining))) : undefined;
+    const output =
+      input.kind === "today"
+        ? queryToday(deadline)
+        : input.kind === "unpriced"
+          ? queryUnpriced(deadline)
+          : buildViewWithCache(input, input.parts, deadline);
+    if (freshForMs === undefined) return output;
+    return { ...output, freshForMs };
+  }
+
   async function hostsList(): Promise<{ hosts: UsageHostListItem[] }> {
     await loaded;
     const hosts = await readHostsFile(dir);
-    hostConfigs = hosts;
-    hostConfigsAt = Date.now();
+    setHostConfigs(hosts);
     return {
       hosts: hosts.map((host) => ({
         name: host.name,
@@ -507,65 +967,72 @@ export function createUsageService(): UsageService {
 
   async function hostsSet(forms: UsageHostForm[]): Promise<{ saved: boolean; error: string | null }> {
     await loaded;
-    const existing = await readHostsFile(dir);
-    const { hosts, error } = applyHostForms(existing, forms);
-    if (error) return { saved: false, error };
-    await writeHostsFile(dir, hosts);
-    hostConfigs = hosts;
-    hostConfigsAt = Date.now();
-    const renames = new Map<string, string>();
-    for (const form of forms) {
-      const from = form.originalName?.trim();
-      const to = form.name.trim();
-      if (from && to && from !== to) renames.set(to, from);
-    }
-    if (renames.size > 0) {
-      const moved = [...renames].flatMap(([to, from]) => {
-        const entry = state.hosts[from];
-        return entry ? [[to, entry] as const] : [];
-      });
-      for (const from of renames.values()) delete state.hosts[from];
-      for (const [to, entry] of moved) state.hosts[to] = entry;
-    }
-    const names = new Set(hosts.filter((host) => host.enabled).map((host) => host.name));
-    for (const name of Object.keys(state.hosts)) {
-      if (!names.has(name)) delete state.hosts[name];
-    }
-    for (const host of hosts) {
-      if (!host.enabled) continue;
-      const previousName = renames.get(host.name) ?? host.name;
-      const before = existing.find((item) => item.name === previousName);
-      const changed =
-        !before ||
-        before.target !== host.target ||
-        before.enabled !== host.enabled ||
-        before.port !== host.port ||
-        before.identityFile !== host.identityFile ||
-        before.password !== host.password ||
-        before.passwordCommand !== host.passwordCommand ||
-        before.nodePath !== host.nodePath ||
-        before.cacheDir !== host.cacheDir ||
-        before.timeoutMs !== host.timeoutMs;
-      if (changed) {
-        const entry = state.hosts[host.name];
-        if (entry) entry.lastAttemptAt = null;
-        else
-          state.hosts[host.name] = {
-            target: host.target,
-            buckets: {},
-            recent: {},
-            sessions: {},
-            lastPullAt: null,
-            lastAttemptAt: null,
-            lastError: null,
-            node: null,
-            generatedAt: null,
-          };
+    if (!writable()) return { saved: false, error: errorText() };
+    return await withMutation(async () => {
+      const existing = await readHostsFile(dir);
+      const { hosts, error } = applyHostForms(existing, forms);
+      if (error) return { saved: false, error };
+      const committed = JSON.parse(lastCommittedJson) as ScanState;
+      const candidateHosts = JSON.parse(JSON.stringify(committed.hosts)) as Record<string, RemoteHostState>;
+      const renames = new Map<string, string>();
+      for (const form of forms) {
+        const from = form.originalName?.trim();
+        const to = form.name.trim();
+        if (from && to && from !== to) renames.set(to, from);
       }
-    }
-    await saveState(dir, state).catch(() => {});
-    void pullHosts(false);
-    return { saved: true, error: null };
+      if (renames.size > 0) {
+        const moved = [...renames].flatMap(([to, from]) => {
+          const entry = candidateHosts[from];
+          return entry ? [[to, entry] as const] : [];
+        });
+        for (const from of renames.values()) delete candidateHosts[from];
+        for (const [to, entry] of moved) candidateHosts[to] = entry;
+      }
+      const names = new Set(hosts.filter((host) => host.enabled).map((host) => host.name));
+      for (const name of Object.keys(candidateHosts)) {
+        if (!names.has(name)) delete candidateHosts[name];
+      }
+      for (const host of hosts) {
+        if (!host.enabled) continue;
+        const previousName = renames.get(host.name) ?? host.name;
+        const before = existing.find((item) => item.name === previousName);
+        const changed =
+          !before ||
+          before.target !== host.target ||
+          before.enabled !== host.enabled ||
+          before.port !== host.port ||
+          before.identityFile !== host.identityFile ||
+          before.password !== host.password ||
+          before.passwordCommand !== host.passwordCommand ||
+          before.nodePath !== host.nodePath ||
+          before.cacheDir !== host.cacheDir ||
+          before.timeoutMs !== host.timeoutMs;
+        if (changed) {
+          const entry = candidateHosts[host.name];
+          if (entry) entry.lastAttemptAt = null;
+          else
+            candidateHosts[host.name] = {
+              target: host.target,
+              buckets: {},
+              recent: {},
+              sessions: {},
+              lastPullAt: null,
+              lastAttemptAt: null,
+              lastError: null,
+              node: null,
+              generatedAt: null,
+            };
+        }
+      }
+      committed.hosts = candidateHosts;
+      const saved = await commitBatch({ hostsText: serializeHostsFile(hosts), stateJson: JSON.stringify(committed) });
+      if (!saved) return { saved: false, error: errorText() };
+      state.hosts = candidateHosts;
+      setHostConfigs(hosts);
+      invalidateQueryCache();
+      if (!stopped && writable()) void track(pullHosts(false));
+      return { saved: true, error: null };
+    });
   }
 
   async function hostTest(form: UsageHostForm): Promise<{ ok: boolean; detail: string }> {
@@ -590,46 +1057,65 @@ export function createUsageService(): UsageService {
 
   async function agentsSet(agents: UsageAgentSetItem[]): Promise<{ saved: boolean; error: string | null }> {
     await loaded;
+    if (!writable()) return { saved: false, error: errorText() };
     const next = defaultAgentsConfig();
     for (const item of agents) {
       if (AGENT_ORDER.includes(item.id)) next[item.id] = item.enabled !== false;
     }
-    try {
-      await writeAgentsConfig(next);
-    } catch (error) {
-      return { saved: false, error: st("保存失败：", "Save failed: ") + (error instanceof Error ? error.message : String(error)) };
-    }
-    agentsConfig = next;
-    agentsConfigAt = Date.now();
-    dirty = true;
-    if (!scanning) schedule(500);
-    return { saved: true, error: null };
+    return await withMutation(async () => {
+      const saved = await commitBatch({ agents: next, stateJson: lastCommittedJson });
+      if (!saved) return { saved: false, error: errorText() };
+      agentsConfig = next;
+      agentsConfigAt = Date.now();
+      invalidateQueryCache();
+      dirty = true;
+      if (!scanning) schedule(500);
+      return { saved: true, error: null };
+    });
   }
 
   async function refresh(): Promise<{ started: boolean }> {
+    await loaded;
+    ensureAvailable();
+    if (!writable()) return { started: false };
+    invalidateQueryCache();
     const started = await startScan(true);
-    void pullHosts(true);
+    if (!stopped && writable()) void track(pullHosts(true));
     return { started };
   }
 
   function markDirty(): void {
+    if (!writable()) return;
     dirty = true;
     if (!scanning) schedule(4_000);
   }
 
-  function stop(): void {
+  async function stop(): Promise<void> {
     stopped = true;
     if (timer) clearTimeout(timer);
     timer = null;
     if (refreshTimer) clearInterval(refreshTimer);
     refreshTimer = null;
+    invalidateQueryCache();
+    await loaded;
+    while (tasks.size > 0) {
+      await Promise.allSettled([...tasks]);
+    }
+    if (store) {
+      await store.drain();
+      await store.close();
+      store = null;
+    }
   }
 
   void loaded.then(() => {
+    if (storageMode === "unavailable") return;
     void refreshPrefs(true);
-    schedule(1_000);
-    void pullHosts(false);
+    if (writable()) {
+      schedule(1_000);
+      void track(pullHosts(false));
+    }
   });
 
-  return { report, agentReport, agentsGet, agentsSet, refresh, hostsList, hostsSet, hostTest, prefsGet, prefsSet, markDirty, stop };
+  return { report, agentReport, query, agentsGet, agentsSet, refresh, hostsList, hostsSet, hostTest, prefsGet, prefsSet, markDirty, stop };
 }

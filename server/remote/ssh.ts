@@ -111,16 +111,27 @@ function runtimePrefix(host: HostConfig): string {
   ].join("\n");
 }
 
-function remoteCommand(host: HostConfig, archiveRetentionDays?: number): string {
+interface RemoteCommandOptions {
+  archiveRetentionDays?: number;
+  op?: string;
+  verifyOnly?: boolean;
+  fenceFile?: string;
+}
+
+function remoteCommand(host: HostConfig, options: RemoteCommandOptions = {}): string {
   let command = `${runtimePrefix(host)}\nexec "$rt" -`;
   if (host.cacheDir) {
     const value = host.cacheDir;
     const safe = /^~\/[\w@%+=:,./-]+$/.test(value) ? value : shellQuote(value);
     command += ` --cache-dir ${safe}`;
   }
+  const { archiveRetentionDays, op, verifyOnly, fenceFile } = options;
   if (typeof archiveRetentionDays === "number" && Number.isFinite(archiveRetentionDays) && archiveRetentionDays >= 0) {
     command += ` --archive-retention-days ${Math.min(3650, Math.round(archiveRetentionDays))}`;
   }
+  if (verifyOnly) command += " --verify-only";
+  if (op && /^[A-Za-z0-9_.-]{1,80}$/.test(op)) command += ` --op ${shellQuote(op)}`;
+  if (fenceFile) command += ` --fence ${shellQuote(fenceFile)}`;
   return command;
 }
 
@@ -128,8 +139,12 @@ function cleanSshError(exitCode: number | null, stderr: string): string {
   if (/command not found/.test(stderr)) return st("远端缺少可用的 JS 运行时（可在主机配置里指定 nodePath）", "Remote has no usable JS runtime (set nodePath in the host config)");
   if (/Permission denied/.test(stderr)) return st("SSH 认证失败（检查密码 / 密钥配置）", "SSH authentication failed (check password/key settings)");
   if (/Host key verification failed/.test(stderr)) return st("SSH Host Key 校验失败", "SSH host key verification failed");
-  const tail = stderr.trim().split("\n").map((line) => line.trim()).filter(Boolean).slice(-2).join(" | ");
-  return tail ? tail.slice(0, 400) : `ssh exited with code ${exitCode}`;
+  if (/agent-usage collector failed: (path|symlink|permission|locked|fresh|version|corrupt|schema|read|write|batch|pending|recovery|fence|remote|unavailable)/.test(stderr)) {
+    const match = /agent-usage collector failed: ([a-z]+)/.exec(stderr);
+    return st("远端存储无法安全写入", "Remote storage cannot be written safely") + (match ? ` (${match[1]})` : "");
+  }
+  if (/timed out|timeout/i.test(stderr)) return st("远端采集超时", "Remote collection timed out");
+  return st("远端命令失败", "Remote command failed") + (exitCode === null ? "" : ` (exit ${exitCode})`);
 }
 
 interface SshExecOptions {
@@ -211,12 +226,43 @@ async function executeSsh(host: HostConfig, pluginDataDir: string, command: stri
   });
 }
 
-export async function pullHost(host: HostConfig, pluginDataDir: string, archiveRetentionDays?: number): Promise<HostPullResult> {
-  return await executeSsh(host, pluginDataDir, remoteCommand(host, archiveRetentionDays), {
+export async function pullHost(
+  host: HostConfig,
+  pluginDataDir: string,
+  archiveRetentionDays?: number,
+  options: { op?: string; fenceFile?: string } = {},
+): Promise<HostPullResult> {
+  return await executeSsh(host, pluginDataDir, remoteCommand(host, { archiveRetentionDays, op: options.op, fenceFile: options.fenceFile }), {
     timeoutMs: host.timeoutMs ?? 180000,
     maxBytes: MAX_STDOUT_BYTES,
     stdin: COLLECTOR_SCRIPT,
   });
+}
+
+export interface HostVerifyResult {
+  ok: boolean;
+  error: string | null;
+  verify: Record<string, unknown> | null;
+}
+
+/** Independent read-only verification of the remote cache commit; never scans or saves. */
+export async function verifyHostCache(host: HostConfig, pluginDataDir: string): Promise<HostVerifyResult> {
+  const result = await executeSsh(host, pluginDataDir, remoteCommand(host, { verifyOnly: true }), {
+    timeoutMs: host.timeoutMs ?? 60000,
+    maxBytes: 256 * 1024,
+    stdin: COLLECTOR_SCRIPT,
+  });
+  if (!result.ok) return { ok: false, error: result.error ?? st("只读核验失败", "Read-only verification failed"), verify: null };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result.stdout);
+  } catch {
+    return { ok: false, error: st("只读核验返回无效", "Read-only verification returned invalid data"), verify: null };
+  }
+  if (!parsed || typeof parsed !== "object" || (parsed as { verify?: unknown }).verify !== true) {
+    return { ok: false, error: st("只读核验返回无效", "Read-only verification returned invalid data"), verify: null };
+  }
+  return { ok: true, error: null, verify: parsed as Record<string, unknown> };
 }
 
 export interface HostTestResult {

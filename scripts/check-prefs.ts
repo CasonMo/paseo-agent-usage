@@ -1,7 +1,10 @@
+import "./test-isolation-gate.cjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { emptyState } from "../server/scan/state";
+import { openStateStore } from "../server/scan/storage";
 import { createUsageService } from "../server/service";
 
 async function main(): Promise<void> {
@@ -11,11 +14,15 @@ async function main(): Promise<void> {
 
   try {
     await mkdir(dataDir, { recursive: true });
-    await writeFile(
-      join(dataDir, "prefs.json"),
-      JSON.stringify({ language: "zh", refreshMinutes: 30, localAlias: "dev" }),
-      { mode: 0o600 },
-    );
+    const seeded = await openStateStore(dataDir, { kind: "local" });
+    try {
+      await seeded.store.commit({
+        prefs: { language: "zh", refreshMinutes: 30, localAlias: "dev" },
+        stateJson: JSON.stringify(emptyState()),
+      });
+    } finally {
+      await seeded.store.close();
+    }
 
     const first = createUsageService();
     try {
@@ -43,7 +50,7 @@ async function main(): Promise<void> {
       });
       assert.equal(withPricingAndRetention.saved, true);
     } finally {
-      first.stop();
+      await first.stop();
     }
 
     const persisted = JSON.parse(await readFile(join(dataDir, "prefs.json"), "utf8")) as {
@@ -62,7 +69,7 @@ async function main(): Promise<void> {
       assert.equal(reloaded.archiveRetentionDays, 180, "archive retention should survive a service restart");
       assert.equal(reloaded.customModelPrices?.[0]?.model, "custom-model-a");
     } finally {
-      second.stop();
+      await second.stop();
     }
 
     console.log("prefs checks passed");

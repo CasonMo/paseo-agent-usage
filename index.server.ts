@@ -1,11 +1,12 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createUsageService } from "./server/service";
 import { checkForUpdate } from "./server/update-check";
-import { usageAgentRpc, usageAgentsGetRpc, usageAgentsSetRpc, usageHostsListRpc, usageHostsSetRpc, usageHostsTestRpc, usagePrefsGetRpc, usagePrefsSetRpc, usageRefreshRpc, usageReportRpc, usageUpdateCheckRpc } from "./shared/usage";
+import { usageAgentRpc, usageAgentsGetRpc, usageAgentsSetRpc, usageHostsListRpc, usageHostsSetRpc, usageHostsTestRpc, usagePrefsGetRpc, usagePrefsSetRpc, usageQueryRpc, usageRefreshRpc, usageReportRpc, usageUpdateCheckRpc } from "./shared/usage";
 
 export default function contribute(server: PluginServerContext) {
   const service = createUsageService();
   server.handle(usageReportRpc, (input) => service.report(input.range, input.origin, input.from || input.to ? { from: input.from, to: input.to } : undefined, input.granularity));
+  server.handle(usageQueryRpc, (input) => service.query(input));
   server.handle(usageRefreshRpc, () => service.refresh());
   server.handle(usageAgentRpc, (input) => service.agentReport(input.agent, input.range, input.origin, input.from || input.to ? { from: input.from, to: input.to } : undefined, input.granularity));
   server.handle(usageHostsListRpc, () => service.hostsList());
@@ -19,8 +20,8 @@ export default function contribute(server: PluginServerContext) {
   const offTurnEnded = server.on("agent.turn_ended", () => {
     service.markDirty();
   });
-  return () => {
+  return async () => {
     offTurnEnded();
-    service.stop();
+    await service.stop();
   };
 }

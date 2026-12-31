@@ -28,9 +28,13 @@ export function formatDurationMs(value: number): string {
   if (minutes < 1) return "<1m";
   if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `${hours}h ${minutes % 60}m`;
+  if (hours < 48) {
+    const rest = minutes % 60;
+    return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`;
+  }
   const days = Math.floor(hours / 24);
-  return `${days}d ${hours % 24}h`;
+  const rest = hours % 24;
+  return rest === 0 ? `${days}d` : `${days}d ${rest}h`;
 }
 
 export function formatCount(value: number): string {

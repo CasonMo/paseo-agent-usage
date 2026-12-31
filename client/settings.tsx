@@ -7,6 +7,7 @@ import type { TextStyle, ViewStyle } from "react-native";
 import { Pressable, Switch, Text, View } from "react-native";
 import type { UsageHostListItem } from "../shared/usage";
 import { usageHostsListRpc, usageHostsSetRpc, usageHostsTestRpc } from "../shared/usage";
+import { useInvalidateUsage } from "./data";
 import { useI18n } from "./i18n";
 
 type Theme = PluginSurfaceProps["theme"];
@@ -98,6 +99,7 @@ function draftToPayload(draft: HostDraft) {
 }
 
 export function HostsManager({ theme }: { theme: Theme }) {
+  const invalidateUsage = useInvalidateUsage();
   const queryClient = useQueryClient();
   const listCall = useRpc(usageHostsListRpc);
   const setCall = useRpc(usageHostsSetRpc);
@@ -112,34 +114,34 @@ export function HostsManager({ theme }: { theme: Theme }) {
   const styles = useMemo(
     () =>
       ({
-        banner: { borderRadius: 10, padding: 10, backgroundColor: theme.colors.surface1 },
+        banner: { borderRadius: 16, padding: 14, backgroundColor: theme.colors.surface1 },
         bannerOk: { borderLeftWidth: 3, borderLeftColor: theme.colors.statusSuccess },
         bannerError: { borderLeftWidth: 3, borderLeftColor: theme.colors.statusDanger },
-        bannerText: { fontSize: 11, color: theme.colors.foreground },
-        section: { backgroundColor: theme.colors.surface1, borderRadius: 10, padding: 12, gap: 10 },
+        bannerText: { fontSize: 12, color: theme.colors.foreground },
+        section: { backgroundColor: theme.colors.surface1, borderRadius: 16, padding: 16, gap: 12 },
         sectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-        sectionTitle: { fontSize: 13, fontWeight: "600", color: theme.colors.foreground },
-        footer: { fontSize: 10, color: theme.colors.foregroundMuted },
-        hostCard: { gap: 6, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface0 },
+        sectionTitle: { fontSize: 14, fontWeight: "600", color: theme.colors.foreground },
+        footer: { fontSize: 11, color: theme.colors.foregroundMuted },
+        hostCard: { gap: 6, padding: 12, borderRadius: 12, backgroundColor: theme.colors.surface0 },
         hostHeader: { flexDirection: "row", alignItems: "center", gap: 8 },
-        hostName: { fontSize: 12, fontWeight: "600", color: theme.colors.foreground },
-        hostTarget: { fontSize: 11, color: theme.colors.foregroundMuted, flex: 1, textAlign: "right" },
-        hostMeta: { fontSize: 10, color: theme.colors.foregroundMuted },
+        hostName: { fontSize: 13, fontWeight: "600", color: theme.colors.foreground },
+        hostTarget: { fontSize: 12, color: theme.colors.foregroundMuted, flex: 1, textAlign: "right" },
+        hostMeta: { fontSize: 11, color: theme.colors.foregroundMuted },
         buttonRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-        smallButton: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, backgroundColor: theme.colors.surface1 },
-        smallButtonText: { fontSize: 11, color: theme.colors.foreground },
-        smallButtonDangerText: { fontSize: 11, color: theme.colors.statusDanger },
-        primaryButton: { paddingHorizontal: 14, paddingVertical: 6, borderRadius: 8, backgroundColor: theme.colors.accent },
-        primaryButtonText: { fontSize: 12, color: theme.colors.accentForeground, fontWeight: "600" },
+        smallButton: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12, backgroundColor: theme.colors.surface1 },
+        smallButtonText: { fontSize: 12, color: theme.colors.foreground },
+        smallButtonDangerText: { fontSize: 12, color: theme.colors.statusDanger },
+        primaryButton: { paddingHorizontal: 14, paddingVertical: 6, borderRadius: 12, backgroundColor: theme.colors.accent },
+        primaryButtonText: { fontSize: 13, color: theme.colors.accentForeground, fontWeight: "600" },
         field: { gap: 4 },
         row2: { flexDirection: "row", gap: 8 },
         flexField: { flex: 1, gap: 4 },
-        fieldLabel: { fontSize: 11, color: theme.colors.foregroundMuted },
+        fieldLabel: { fontSize: 12, color: theme.colors.foregroundMuted },
         input: {
-          fontSize: 12,
+          fontSize: 13,
           color: theme.colors.foreground,
           backgroundColor: theme.colors.surface0,
-          borderRadius: 8,
+          borderRadius: 12,
           paddingHorizontal: 10,
           paddingVertical: 8,
           borderWidth: 1,
@@ -148,9 +150,9 @@ export function HostsManager({ theme }: { theme: Theme }) {
         chipRow: { flexDirection: "row", gap: 6 },
         chip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: theme.colors.surface0 },
         chipActive: { backgroundColor: theme.colors.accent },
-        chipText: { fontSize: 11, color: theme.colors.foregroundMuted },
+        chipText: { fontSize: 12, color: theme.colors.foregroundMuted },
         chipTextActive: { color: theme.colors.accentForeground },
-        testResult: { fontSize: 10, lineHeight: 14 },
+        testResult: { fontSize: 11, lineHeight: 14 },
         testOk: { color: theme.colors.statusSuccess },
         testError: { color: theme.colors.statusDanger },
       }) satisfies Record<string, ViewStyle | TextStyle>,
@@ -167,6 +169,7 @@ export function HostsManager({ theme }: { theme: Theme }) {
       const result = await setCall({ hosts: drafts.map(draftToPayload) });
       if (result.saved) {
         setMessage({ kind: "ok", text: t("hosts.saved") });
+        void invalidateUsage();
         await queryClient.invalidateQueries({ queryKey: ["agent-usage-hosts"] });
         return true;
       }

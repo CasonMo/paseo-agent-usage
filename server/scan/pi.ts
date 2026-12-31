@@ -1,21 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { recordCall, recordFileBucket, recordFileSession, type FileState, type ScanState, type SessionEntry, type UsageBucket } from "./state";
+import { piDedupOf } from "./pi-dedup";
 import { clipTitle, firstMessageText, forEachNewLine, localHourKey, MACHINE_LABEL, num } from "./util";
 
 export const PI = "pi";
-
-/**
- * Cross-file dedup ledger cap. Every counted message leaves an
- * "entryId@timestamp" key behind so that copies in other files are skipped.
- * 400k entries is decades of headroom; if the cap is ever reached the oldest
- * keys are dropped first (a much-older message newly copied into a fork could
- * then be counted again, which is acceptable at that scale).
- */
-const PI_SEEN_LIMIT = 400_000;
-
-/** Reuse the dedup lookup across files in one scan; rebuilt if the ledger array is replaced. */
-const seenCache = new WeakMap<ScanState, { keys: string[]; set: Set<string> }>();
 
 export function piRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   const home = homedir();
@@ -36,10 +25,7 @@ export async function scanPiFile(state: ScanState, path: string): Promise<void> 
   const base = path.split("/").pop() ?? "";
   const underscore = base.lastIndexOf("_");
   const session = (underscore >= 0 ? base.slice(underscore + 1) : base).replace(/\.jsonl$/, "");
-  const cached = seenCache.get(state);
-  const ledger = !cached || cached.keys !== state.pi.seen ? { keys: state.pi.seen, set: new Set(state.pi.seen) } : cached;
-  seenCache.set(state, ledger);
-  const seen = ledger.set;
+  const ledger = piDedupOf(state);
   const result = await forEachNewLine(path, previousState?.offset ?? 0, (line) => {
     if (line.includes('"role":"user"')) {
       try {
@@ -77,14 +63,7 @@ export async function scanPiFile(state: ScanState, path: string): Promise<void> 
     // Pi fork / sub-run files replay messages copied from their parent with the
     // same entry id and timestamp. Count each message once across all files: a
     // rewritten or regenerated message gets a new id and is still counted.
-    const entryId = typeof entry.id === "string" ? entry.id : "";
-    const timestamp = typeof entry.timestamp === "string" ? entry.timestamp : "";
-    if (entryId && timestamp) {
-      const key = `${entryId}@${timestamp}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      state.pi.seen.push(key);
-    }
+    if (!ledger.claim(entry.id, entry.timestamp)) return;
     const cost = typeof usage.cost?.total === "number" && usage.cost.total > 0 ? usage.cost.total : 0;
     const model = typeof message.model === "string" && message.model ? message.model : "unknown";
     const input = num(usage.input);
@@ -130,10 +109,7 @@ export async function scanPiFile(state: ScanState, path: string): Promise<void> 
     });
   });
   if (!result) return;
-  if (state.pi.seen.length > PI_SEEN_LIMIT) {
-    const removed = state.pi.seen.splice(0, state.pi.seen.length - PI_SEEN_LIMIT);
-    for (const key of removed) seen.delete(key);
-  }
+  ledger.trim();
   const ledgerFrom0 = !previousState || previousState.offset === 0 || Boolean(previousState.ledgerFrom0);
   const fileState: FileState = { offset: result.offset, size: result.size, mtimeMs: result.mtimeMs, project, sessionTitle: title || undefined };
   if (ledgerFrom0) fileState.ledgerFrom0 = true;

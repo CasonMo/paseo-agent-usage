@@ -1,21 +1,22 @@
 import { useMemo, useState } from "react";
 import { Text, View } from "react-native";
-import type { UsageModelItem } from "../../shared/usage";
 import { agentColor, TOKEN_COLORS, COST_COLOR } from "../agents";
 import { totalTokens } from "../dashboard-data";
 import { formatTokens, formatUsd } from "../format";
-import { Empty, MetricSwitch, ScatterPlot, ShareBar, StackedColumns, TrendChart } from "../visuals";
-import { costSourceShort, downsampleSeries, hitOf, percentText, pick, pointAverageRequest, pointCacheHit, pointOutputRatio, sum, unpricedSummary, type CardProps } from "./shared";
+import { Empty, Legend, MetricSwitch, ScatterPlot, ShareBar, StackedColumns, TrendChart } from "../visuals";
+import { chartLabel, costSourceShort, downsampleSeries, hitOf, missingDataText, percentText, pick, pointAverageRequest, pointCacheHit, pointOutputRatio, sum, unpricedSummary, type CardProps } from "./shared";
 
 export function CacheHitCard({ data, theme, locale, compact }: CardProps) {
-  const series = useMemo(() => downsampleSeries(data.series, compact ? 30 : 60), [data.series, compact]);
+  const source = data.series ?? [];
+  const series = useMemo(() => downsampleSeries(source, compact ? 30 : 60), [source, compact]);
+  if (!data.totals || !data.series) return <Empty theme={theme} text={missingDataText(locale)} />;
   const hit = hitOf(data.totals);
   if (data.totals.cacheRead <= 0) return <Empty theme={theme} text={pick(locale, "当前范围没有缓存读取。", "No cache reads in this range.")} />;
   return (
     <View style={{ gap: 6 }}>
       <TrendChart
         theme={theme}
-        points={series.map((point) => ({ label: point.label, value: (pointCacheHit(point) ?? 0) * 100, detail: point.full }))}
+        points={series.map((point) => ({ ...chartLabel(point), value: (pointCacheHit(point) ?? 0) * 100 }))}
         color={TOKEN_COLORS.cacheRead}
         format={(value) => `${value.toFixed(0)}%`}
         mode="line"
@@ -25,7 +26,7 @@ export function CacheHitCard({ data, theme, locale, compact }: CardProps) {
         height={120}
         compact={compact}
       />
-      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
         {pick(locale, `当前 ${hit === null ? "—" : percentText(hit)}，缓存读 ${formatTokens(data.totals.cacheRead)}。`, `Now ${hit === null ? "—" : percentText(hit)}, cache read ${formatTokens(data.totals.cacheRead)}.`)}
       </Text>
     </View>
@@ -33,7 +34,9 @@ export function CacheHitCard({ data, theme, locale, compact }: CardProps) {
 }
 
 export function CacheFlowCard({ data, theme, locale, compact }: CardProps) {
-  const series = useMemo(() => downsampleSeries(data.series, compact ? 30 : 60), [data.series, compact]);
+  const source = data.series ?? [];
+  const series = useMemo(() => downsampleSeries(source, compact ? 30 : 60), [source, compact]);
+  if (!data.totals || !data.series) return <Empty theme={theme} text={missingDataText(locale)} />;
   const read = data.totals.cacheRead;
   const write = data.totals.cacheWrite;
   const ratio = write > 0 ? read / write : null;
@@ -48,14 +51,14 @@ export function CacheFlowCard({ data, theme, locale, compact }: CardProps) {
         ]}
       />
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14 }}>
-        <Text style={{ fontSize: 11, color: theme.colors.foreground }}>{pick(locale, "缓存读", "Cache read")} <Text style={{ fontWeight: "700" }}>{formatTokens(read)}</Text></Text>
-        <Text style={{ fontSize: 11, color: theme.colors.foreground }}>{pick(locale, "缓存写", "Cache write")} <Text style={{ fontWeight: "700" }}>{formatTokens(write)}</Text></Text>
-        <Text style={{ fontSize: 11, color: theme.colors.foreground }}>{pick(locale, "读写比", "Read/write")} <Text style={{ fontWeight: "700" }}>{ratio === null ? "—" : `${ratio.toFixed(1)}×`}</Text></Text>
+        <Text style={{ fontSize: 12, color: theme.colors.foreground }}>{pick(locale, "缓存读", "Cache read")} <Text style={{ fontWeight: "700" }}>{formatTokens(read)}</Text></Text>
+        <Text style={{ fontSize: 12, color: theme.colors.foreground }}>{pick(locale, "缓存写", "Cache write")} <Text style={{ fontWeight: "700" }}>{formatTokens(write)}</Text></Text>
+        <Text style={{ fontSize: 12, color: theme.colors.foreground }}>{pick(locale, "读写比", "Read/write")} <Text style={{ fontWeight: "700" }}>{ratio === null ? "—" : `${ratio.toFixed(1)}×`}</Text></Text>
       </View>
       {write > 0 ? (
         <TrendChart
           theme={theme}
-          points={series.map((point) => ({ label: point.label, value: point.cacheWrite, detail: point.full }))}
+          points={series.map((point) => ({ ...chartLabel(point), value: point.cacheWrite }))}
           color={TOKEN_COLORS.cacheWrite}
           format={formatTokens}
           average
@@ -65,20 +68,22 @@ export function CacheFlowCard({ data, theme, locale, compact }: CardProps) {
       ) : (
         <Empty theme={theme} text={pick(locale, "该范围没有缓存写；缓存读仍可被复用。", "No cache writes in this range; cache reads can still be reused.")} />
       )}
-      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>{pick(locale, "缓存写是新增提示词缓存，缓存读是命中后的复用。", "Cache write fills the prompt cache; cache read reuses it.")}</Text>
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{pick(locale, "缓存写是新增提示词缓存，缓存读是命中后的复用。", "Cache write fills the prompt cache; cache read reuses it.")}</Text>
     </View>
   );
 }
 
 export function AvgRequestCard({ data, theme, locale, compact }: CardProps) {
-  const series = useMemo(() => downsampleSeries(data.series, compact ? 30 : 60), [data.series, compact]);
+  const source = data.series ?? [];
+  const series = useMemo(() => downsampleSeries(source, compact ? 30 : 60), [source, compact]);
+  if (!data.totals || !data.series) return <Empty theme={theme} text={missingDataText(locale)} />;
   const totals = data.totals;
   const avg = totals.requests > 0 ? totalTokens(totals) / totals.requests : 0;
   return (
     <View style={{ gap: 6 }}>
       <TrendChart
         theme={theme}
-        points={series.map((point) => ({ label: point.label, value: pointAverageRequest(point), detail: point.full }))}
+        points={series.map((point) => ({ ...chartLabel(point), value: pointAverageRequest(point) }))}
         color={TOKEN_COLORS.input}
         format={formatTokens}
         mode="line"
@@ -86,7 +91,7 @@ export function AvgRequestCard({ data, theme, locale, compact }: CardProps) {
         height={112}
         compact={compact}
       />
-      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
         {pick(
           locale,
           `当前均值 ${formatTokens(avg)} tok/次；输入 ${formatTokens(totals.requests > 0 ? totals.input / totals.requests : 0)}，输出 ${formatTokens(totals.requests > 0 ? totals.output / totals.requests : 0)}。`,
@@ -98,7 +103,9 @@ export function AvgRequestCard({ data, theme, locale, compact }: CardProps) {
 }
 
 export function IoStructureCard({ data, theme, locale, compact }: CardProps) {
-  const series = useMemo(() => downsampleSeries(data.series, compact ? 30 : 60), [data.series, compact]);
+  const source = data.series ?? [];
+  const series = useMemo(() => downsampleSeries(source, compact ? 30 : 60), [source, compact]);
+  if (!data.totals || !data.series) return <Empty theme={theme} text={missingDataText(locale)} />;
   const totals = data.totals;
   const total = totalTokens(totals);
   const reasoningShare = total > 0 ? totals.reasoning / total : 0;
@@ -106,7 +113,7 @@ export function IoStructureCard({ data, theme, locale, compact }: CardProps) {
     <View style={{ gap: 6 }}>
       <TrendChart
         theme={theme}
-        points={series.map((point) => ({ label: point.label, value: pointOutputRatio(point), detail: point.full }))}
+        points={series.map((point) => ({ ...chartLabel(point), value: pointOutputRatio(point) }))}
         color={TOKEN_COLORS.output}
         format={(value) => `${value.toFixed(2)}×`}
         mode="line"
@@ -114,7 +121,7 @@ export function IoStructureCard({ data, theme, locale, compact }: CardProps) {
         height={112}
         compact={compact}
       />
-      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
         {pick(
           locale,
           `输出/输入比；Reasoning 占总量 ${percentText(reasoningShare, 1)}，平均每次 ${formatTokens(totals.requests > 0 ? totals.reasoning / totals.requests : 0)} tok。`,
@@ -128,7 +135,7 @@ export function IoStructureCard({ data, theme, locale, compact }: CardProps) {
 export function EfficiencyQuadrantCard({ data, theme, locale }: CardProps) {
   const groups = useMemo(() => {
     const map = new Map<string, { key: string; tokens: number; requests: number; input: number; cacheRead: number; cacheWrite: number; agents: Set<string> }>();
-    for (const model of data.models as UsageModelItem[]) {
+    for (const model of data.models ?? []) {
       const key = model.model || "unknown";
       const group = map.get(key) ?? { key, tokens: 0, requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, agents: new Set<string>() };
       group.tokens += model.totalTokens;
@@ -141,6 +148,7 @@ export function EfficiencyQuadrantCard({ data, theme, locale }: CardProps) {
     }
     return [...map.values()].filter((group) => group.requests > 0).sort((a, b) => b.requests - a.requests).slice(0, 14);
   }, [data.models]);
+  if (!data.models) return <Empty theme={theme} text={missingDataText(locale)} />;
   if (groups.length === 0) return <Empty theme={theme} text={pick(locale, "当前范围没有模型数据。", "No model data in this range.")} />;
   const maxRequests = Math.max(1, ...groups.map((group) => group.requests));
   const points = groups.map((group) => {
@@ -157,15 +165,8 @@ export function EfficiencyQuadrantCard({ data, theme, locale }: CardProps) {
   return (
     <View style={{ gap: 6 }}>
       <ScatterPlot theme={theme} points={points} xLabel={pick(locale, "Token / 请求", "Tokens / request")} yLabel={pick(locale, "缓存命中", "Cache hit")} formatX={formatTokens} formatY={(value) => `${Math.round(value * 100)}%`} logX height={180} />
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-        {groups.slice(0, 6).map((group) => (
-          <View key={group.key} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: agentColor([...group.agents][0] ?? "codex") }} />
-            <Text style={{ fontSize: 9, color: theme.colors.foregroundMuted }}>{group.key}</Text>
-          </View>
-        ))}
-      </View>
-      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>{pick(locale, "越靠左上（请求更小、缓存命中更高）越省；气泡越大请求越多。", "Up and left (smaller requests, higher cache hit) is more efficient; bigger bubbles mean more requests.")}</Text>
+      <Legend theme={theme} items={points.slice(0, 6)} />
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{pick(locale, "越靠左上（请求更小、缓存命中更高）越省；气泡越大请求越多。", "Up and left (smaller requests, higher cache hit) is more efficient; bigger bubbles mean more requests.")}</Text>
     </View>
   );
 }
@@ -174,23 +175,29 @@ type CostView = "trend" | "efficiency";
 
 export function CostCard({ data, theme, locale, compact }: CardProps) {
   const [view, setView] = useState<CostView>("trend");
+  const source = data.series ?? [];
+  const series = useMemo(() => downsampleSeries(source, compact ? 30 : 60), [source, compact]);
+  if (!data.totals || !data.agents || !data.series) return <Empty theme={theme} text={missingDataText(locale)} />;
   const agents = data.agents.filter((agent) => agent.costUsd > 0);
   const totalCost = sum(agents.map((agent) => agent.costUsd));
-  const series = useMemo(() => downsampleSeries(data.series, compact ? 30 : 60), [data.series, compact]);
   const unpricedNote = unpricedSummary(data.totals.unpricedTokens, data.totals.unpricedModels, locale);
   if (agents.length === 0) {
     return (
       <View style={{ gap: 4 }}>
         <Empty theme={theme} text={pick(locale, "当前范围内暂无已定价的成本数据。", "No priced cost data in this range.")} />
-        {unpricedNote ? <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>{unpricedNote}</Text> : null}
+        {unpricedNote ? <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{unpricedNote}</Text> : null}
       </View>
     );
   }
+  const pair = { flexDirection: "row", flexWrap: "wrap", flexBasis: compact ? "100%" : 0, flexGrow: 2, minWidth: 0, gap: 8 } as const;
+  const field = { flexBasis: compact ? 112 : 0, flexGrow: 1, minWidth: 0, maxWidth: "100%", gap: 3 } as const;
+  const caption = { fontSize: 12, color: theme.colors.foregroundMuted };
   return (
     <View style={{ gap: 7 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
         <MetricSwitch
           theme={theme}
+          compact={compact}
           value={view}
           options={[
             { value: "trend", label: pick(locale, "趋势", "Trend") },
@@ -198,19 +205,19 @@ export function CostCard({ data, theme, locale, compact }: CardProps) {
           ]}
           onChange={setView}
         />
-        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", maxWidth: "100%", alignItems: "baseline", gap: 8 }}>
+          <Text style={{ maxWidth: "100%", fontSize: 18, fontWeight: "700", color: theme.colors.foreground, fontVariant: ["tabular-nums"] }}>{formatUsd(totalCost)}</Text>
           {data.totals.cacheSavingsUsd > 0 ? (
-            <Text style={{ fontSize: 10, color: theme.colors.statusSuccess, fontVariant: ["tabular-nums"] }}>
+            <Text style={{ maxWidth: "100%", fontSize: 12, color: theme.colors.statusSuccess, fontVariant: ["tabular-nums"] }}>
               {pick(locale, `缓存省 ${formatUsd(data.totals.cacheSavingsUsd)}`, `Saved ${formatUsd(data.totals.cacheSavingsUsd)}`)}
             </Text>
           ) : null}
-          <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foreground, fontVariant: ["tabular-nums"] }}>{formatUsd(totalCost)}</Text>
         </View>
       </View>
       {view === "trend" ? (
         <TrendChart
           theme={theme}
-          points={series.map((point) => ({ label: point.label, value: point.costUsd, detail: point.full }))}
+          points={series.map((point) => ({ ...chartLabel(point), value: point.costUsd }))}
           color={COST_COLOR}
           format={formatUsd}
           average
@@ -219,13 +226,6 @@ export function CostCard({ data, theme, locale, compact }: CardProps) {
         />
       ) : (
         <View style={{ gap: 4 }}>
-          <View style={{ flexDirection: "row", paddingBottom: 2 }}>
-            <Text style={{ flex: 1, fontSize: 9, color: theme.colors.foregroundMuted }}>{pick(locale, "Agent", "Agent")}</Text>
-            <Text style={{ width: 34, textAlign: "right", fontSize: 9, color: theme.colors.foregroundMuted }}>{pick(locale, "口径", "Src")}</Text>
-            <Text style={{ width: 54, textAlign: "right", fontSize: 9, color: theme.colors.foregroundMuted }}>{pick(locale, "成本", "Cost")}</Text>
-            <Text style={{ width: 54, textAlign: "right", fontSize: 9, color: theme.colors.foregroundMuted }}>{pick(locale, "$/1M", "$/1M")}</Text>
-            <Text style={{ width: 50, textAlign: "right", fontSize: 9, color: theme.colors.foregroundMuted }}>{pick(locale, "$/次", "$/req")}</Text>
-          </View>
           {agents
             .slice()
             .sort((a, b) => b.costUsd - a.costUsd)
@@ -233,24 +233,40 @@ export function CostCard({ data, theme, locale, compact }: CardProps) {
               const perM = agent.totalTokens > 0 ? agent.costUsd / (agent.totalTokens / 1_000_000) : 0;
               const perRequest = agent.requests > 0 ? agent.costUsd / agent.requests : 0;
               return (
-                <View key={agent.id} style={{ flexDirection: "row", alignItems: "center", paddingVertical: 5, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
-                  <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 5 }}>
-                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: agentColor(agent.id) }} />
-                    <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foreground }}>{agent.label}</Text>
+                <View key={agent.id} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingVertical: 8, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                  <View style={[pair, { alignItems: "center", flexWrap: "nowrap" }]}>
+                    <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: agentColor(agent.id) }} />
+                    <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 13, fontWeight: "600", color: theme.colors.foreground }}>Agent · {agent.label}</Text>
                   </View>
-                  <Text style={{ width: 34, textAlign: "right", fontSize: 9, color: theme.colors.foregroundMuted }}>{costSourceShort(agent.reportedCostUsd, agent.estimatedCostUsd, locale)}</Text>
-                  <Text style={{ width: 54, textAlign: "right", fontSize: 11, color: theme.colors.foreground, fontVariant: ["tabular-nums"] }}>{formatUsd(agent.costUsd)}</Text>
-                  <Text style={{ width: 54, textAlign: "right", fontSize: 11, color: theme.colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{perM > 0 ? `$${perM.toFixed(2)}` : "—"}</Text>
-                  <Text style={{ width: 50, textAlign: "right", fontSize: 11, color: theme.colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{perRequest > 0 ? `$${perRequest.toFixed(3)}` : "—"}</Text>
+                  <View style={pair}>
+                    <View style={field}>
+                      <Text style={caption}>{pick(locale, "成本", "Cost")}</Text>
+                      <Text style={{ fontSize: 15, fontWeight: "700", color: theme.colors.foreground, fontVariant: ["tabular-nums"] }}>{formatUsd(agent.costUsd)}</Text>
+                    </View>
+                    <View style={field}>
+                      <Text style={caption}>{pick(locale, "计价来源", "Source")}</Text>
+                      <Text style={{ fontSize: 13, color: theme.colors.foreground }}>{costSourceShort(agent.reportedCostUsd, agent.estimatedCostUsd, locale)}</Text>
+                    </View>
+                  </View>
+                  <View style={pair}>
+                    <View style={field}>
+                      <Text style={caption}>$/1M</Text>
+                      <Text style={{ fontSize: 13, color: theme.colors.foreground, fontVariant: ["tabular-nums"] }}>{perM > 0 ? `$${perM.toFixed(2)}` : "—"}</Text>
+                    </View>
+                    <View style={field}>
+                      <Text style={caption}>{pick(locale, "$/次", "$/req")}</Text>
+                      <Text style={{ fontSize: 13, color: theme.colors.foreground, fontVariant: ["tabular-nums"] }}>{perRequest > 0 ? `$${perRequest.toFixed(3)}` : "—"}</Text>
+                    </View>
+                  </View>
                 </View>
               );
             })}
         </View>
       )}
-      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
         {pick(locale, "日志上报值优先，未上报模型按 API 费率表估算；$/1M 为每百万 Token 成本。", "Reported costs take precedence; unbilled models use API-equivalent rates. $/1M is cost per million tokens.")}
       </Text>
-      {unpricedNote ? <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>{unpricedNote}</Text> : null}
+      {unpricedNote ? <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{unpricedNote}</Text> : null}
     </View>
   );
 }
@@ -259,7 +275,9 @@ type CumulativeMetric = "tokens" | "cost";
 
 export function CumulativeCard({ data, theme, locale, compact }: CardProps) {
   const [metric, setMetric] = useState<CumulativeMetric>("tokens");
-  const series = useMemo(() => downsampleSeries(data.series, compact ? 24 : 48), [data.series, compact]);
+  const source = data.series ?? [];
+  const series = useMemo(() => downsampleSeries(source, compact ? 24 : 48), [source, compact]);
+  if (!data.series || !data.agents) return <Empty theme={theme} text={missingDataText(locale)} />;
   const agents = data.agents.filter((agent) => (metric === "tokens" ? agent.totalTokens > 0 : agent.costUsd > 0));
   const running = new Map<string, number>();
   const points = series.map((point) => {
@@ -269,7 +287,7 @@ export function CumulativeCard({ data, theme, locale, compact }: CardProps) {
       running.set(agent.id, next);
       return next;
     });
-    return { key: point.key, label: point.label, detail: point.full, parts };
+    return { ...chartLabel(point), parts };
   });
   const final = points[points.length - 1]?.parts.reduce((total, value) => total + value, 0) ?? 0;
   return (
@@ -277,6 +295,7 @@ export function CumulativeCard({ data, theme, locale, compact }: CardProps) {
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap", paddingBottom: 2 }}>
         <MetricSwitch
           theme={theme}
+          compact={compact}
           value={metric}
           options={[
             { value: "tokens", label: pick(locale, "Token", "Tokens") },
@@ -284,7 +303,7 @@ export function CumulativeCard({ data, theme, locale, compact }: CardProps) {
           ]}
           onChange={setMetric}
         />
-        <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foreground, fontVariant: ["tabular-nums"] }}>{metric === "tokens" ? formatTokens(final) : formatUsd(final)}</Text>
+        <Text style={{ maxWidth: "100%", fontSize: 16, fontWeight: "700", color: theme.colors.foreground, fontVariant: ["tabular-nums"] }}>{metric === "tokens" ? formatTokens(final) : formatUsd(final)}</Text>
       </View>
       {agents.length === 0 ? (
         <Empty theme={theme} text={pick(locale, "当前范围没有可累计的已定价成本。", "No priced cost to accumulate in this range.")} />
@@ -300,7 +319,7 @@ export function CumulativeCard({ data, theme, locale, compact }: CardProps) {
           />
         </View>
       )}
-      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>{pick(locale, "累计曲线按 Agent 分层；成本包含日志上报与 API 估算。", "Cumulative curve split by agent; cost includes reported and API-estimated amounts.")}</Text>
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{pick(locale, "累计曲线按 Agent 分层；成本包含日志上报与 API 估算。", "Cumulative curve split by agent; cost includes reported and API-estimated amounts.")}</Text>
     </View>
   );
 }

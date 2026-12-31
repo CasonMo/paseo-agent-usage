@@ -7,7 +7,8 @@ import { z } from "zod";
  * (`service.ts` / `report.ts`) and the client derive their lists from here, so
  * wiring a new adapter means adding one entry here plus its scanner.
  */
-export const AGENT_IDS: readonly string[] = ["claude", "codex", "opencode", "pi", "agy", "codebuddy"];
+const AGENT_ID_VALUES = ["claude", "codex", "opencode", "pi", "agy", "codebuddy"] as const;
+export const AGENT_IDS: readonly string[] = AGENT_ID_VALUES;
 export const AGENT_LABELS: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
@@ -356,6 +357,182 @@ export const usageAgentRpc = defineRpc({
   }),
   output: agentReportOutput,
 });
+
+export const usagePartSchema = z.enum([
+  "totals",
+  "previousTotals",
+  "agents",
+  "previousAgents",
+  "series",
+  "models",
+  "projects",
+  "activeDays",
+  "calendar",
+  "hourOfWeek",
+  "hourOfDay",
+  "weekday",
+  "agentModels",
+  "projectAgents",
+  "agentHours",
+  "sessionStats",
+  "sessionStarts",
+  "requestStats",
+  "sessions",
+  "sessionCount",
+  "requests",
+  "monthToDate",
+  "firstDay",
+]);
+export type UsagePart = z.infer<typeof usagePartSchema>;
+
+const AGGREGATE_ONLY_PARTS: ReadonlySet<UsagePart> = new Set(["agents", "previousAgents", "agentModels", "projectAgents", "agentHours"]);
+const AGENT_ONLY_PARTS: ReadonlySet<UsagePart> = new Set(["sessions", "sessionCount", "requests"]);
+export const USAGE_CUSTOM_RANGE_MAX_DAYS = 3660;
+const isoDateKeySchema = z.iso.date();
+
+export function isValidUsageDateKey(value: string): boolean {
+  return isoDateKeySchema.safeParse(value).success;
+}
+
+export function isValidUsageCustomRange(from: string, to: string): boolean {
+  if (!isValidUsageDateKey(from) || !isValidUsageDateKey(to)) return false;
+  return Math.abs(Date.parse(`${from}T00:00:00.000Z`) - Date.parse(`${to}T00:00:00.000Z`)) <= USAGE_CUSTOM_RANGE_MAX_DAYS * 86_400_000;
+}
+
+export const usageActiveDaysSchema = z.object({
+  active: z.number(),
+  days: z.number(),
+});
+
+export const usageViewDataSchema = z
+  .object({
+    totals: totalsSchema.optional(),
+    previousTotals: totalsSchema.optional(),
+    agents: z.array(agentItemSchema).optional(),
+    previousAgents: z.array(agentItemSchema).optional(),
+    series: z.array(seriesPointSchema).optional(),
+    models: z.array(modelItemSchema).optional(),
+    projects: z.array(projectItemSchema).optional(),
+    activeDays: usageActiveDaysSchema.optional(),
+    calendar: calendarStatsSchema.optional(),
+    hourOfWeek: timeMatrixSchema.optional(),
+    hourOfDay: timeMatrixSchema.optional(),
+    weekday: timeMatrixSchema.optional(),
+    agentModels: pairMatrixSchema.optional(),
+    projectAgents: pairMatrixSchema.optional(),
+    agentHours: pairMatrixSchema.optional(),
+    sessionStats: sessionStatsSchema.optional(),
+    sessionStarts: z.array(z.number()).length(24).optional(),
+    requestStats: requestStatsSchema.optional(),
+    sessions: z.array(sessionItemSchema).optional(),
+    sessionCount: z.number().optional(),
+    requests: z.array(callRecordSchema).optional(),
+    monthToDate: monthToDateSchema.optional(),
+    firstDay: z.string().nullable().optional(),
+  })
+  .strict();
+
+export const usageAgentOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+});
+
+export const usageTodayQuerySchema = z.strictObject({
+  kind: z.literal("today"),
+});
+
+export const usageUnpricedQuerySchema = z.strictObject({
+  kind: z.literal("unpriced"),
+});
+
+export const usageViewQuerySchema = z
+  .strictObject({
+    kind: z.literal("view"),
+    range: usageRangeSchema,
+    origin: z.string().min(1).optional(),
+    agent: z.enum(AGENT_ID_VALUES).optional(),
+    from: isoDateKeySchema.optional(),
+    to: isoDateKeySchema.optional(),
+    granularity: usageGranularitySchema.optional(),
+    parts: z.array(usagePartSchema).max(usagePartSchema.options.length),
+  })
+  .superRefine((value, ctx) => {
+    if (value.range === "custom") {
+      if (value.from === undefined) {
+        ctx.addIssue({ code: "custom", path: ["from"], message: "custom range requires from" });
+      }
+      if (value.to === undefined) {
+        ctx.addIssue({ code: "custom", path: ["to"], message: "custom range requires to" });
+      }
+      if (value.from !== undefined && value.to !== undefined && isValidUsageDateKey(value.from) && isValidUsageDateKey(value.to)) {
+        if (!isValidUsageCustomRange(value.from, value.to)) {
+          ctx.addIssue({ code: "custom", path: ["to"], message: "custom range exceeds the allowed span" });
+        }
+      }
+    } else {
+      if (value.from !== undefined) ctx.addIssue({ code: "custom", path: ["from"], message: "from is only valid for custom range" });
+      if (value.to !== undefined) ctx.addIssue({ code: "custom", path: ["to"], message: "to is only valid for custom range" });
+    }
+    const seen = new Set<UsagePart>();
+    for (let index = 0; index < value.parts.length; index += 1) {
+      const part = value.parts[index] as UsagePart;
+      if (seen.has(part)) {
+        ctx.addIssue({ code: "custom", path: ["parts", index], message: `duplicate part: ${part}` });
+      }
+      seen.add(part);
+      if (value.agent !== undefined && AGGREGATE_ONLY_PARTS.has(part)) {
+        ctx.addIssue({ code: "custom", path: ["parts", index], message: `aggregate-only part: ${part}` });
+      }
+      if (value.agent === undefined && AGENT_ONLY_PARTS.has(part)) {
+        ctx.addIssue({ code: "custom", path: ["parts", index], message: `agent-only part: ${part}` });
+      }
+    }
+  });
+
+export const usageQueryInput = z.discriminatedUnion("kind", [usageTodayQuerySchema, usageUnpricedQuerySchema, usageViewQuerySchema]);
+
+export const usageTodayResultSchema = z.strictObject({
+  kind: z.literal("today"),
+  totalTokens: z.number(),
+  scanning: z.boolean(),
+  freshForMs: z.number().int().min(0).max(10_000).optional(),
+});
+
+export const usageUnpricedResultSchema = z.strictObject({
+  kind: z.literal("unpriced"),
+  unpricedModels: z.array(z.string()),
+  freshForMs: z.number().int().min(0).max(10_000).optional(),
+});
+
+export const usageViewResultSchema = z.strictObject({
+  kind: z.literal("view"),
+  generatedAt: z.number(),
+  scanning: z.boolean(),
+  scanDone: z.number(),
+  scanTotal: z.number(),
+  scanError: z.string().nullable(),
+  firstDay: z.string().nullable(),
+  agent: z.string().optional(),
+  label: z.string().optional(),
+  availableAgents: z.array(usageAgentOptionSchema),
+  origins: z.array(originSchema),
+  todayTokens: z.number().optional(),
+  data: usageViewDataSchema,
+  freshForMs: z.number().int().min(0).max(10_000).optional(),
+});
+
+export const usageQueryOutput = z.discriminatedUnion("kind", [usageTodayResultSchema, usageUnpricedResultSchema, usageViewResultSchema]);
+
+export const usageQueryRpc = defineRpc({
+  name: "usage.query",
+  input: usageQueryInput,
+  output: usageQueryOutput,
+});
+
+export type UsageQueryInput = z.infer<typeof usageQueryInput>;
+export type UsageQueryOutput = z.infer<typeof usageQueryOutput>;
+export type UsageViewData = z.infer<typeof usageViewDataSchema>;
+export type UsageViewResult = z.infer<typeof usageViewResultSchema>;
 
 export const hostFormSchema = z.object({
   name: z.string(),

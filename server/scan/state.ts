@@ -1,10 +1,23 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { localHourKey } from "./util";
+import { DEFAULT_ARCHIVE_RETENTION_DAYS, pruneArchivedHistoryAt } from "./archive-memory";
+import { readStateVerified, saveStateVerified } from "./storage";
+import { recordRecentCall } from "./recent-calls";
+import {
+  addBucketByKey,
+  applyModelTuple,
+  mergeBuckets,
+  mergeSessionEntry,
+  sanitizeBuckets,
+  sanitizeSessions,
+  seedLegacySessionBilled,
+} from "./usage-aggregates";
+
+export { addBucketByKey, mergeBuckets, mergeSessionEntry, sanitizeBuckets, sanitizeSessions };
+export { archiveFileContribution, revokeArchivedFile, revokeFileContribution } from "./archive-memory";
 
 export const STATE_VERSION = 13;
-export const DEFAULT_ARCHIVE_RETENTION_DAYS = 0;
+export { DEFAULT_ARCHIVE_RETENTION_DAYS };
 
 /** Compact per-model token tuple `[input, output, cacheRead, cacheWrite]`. */
 export type TokenTuple = [number, number, number, number];
@@ -144,35 +157,6 @@ export interface SessionDelta {
   title?: string;
 }
 
-function applyModelTuple(
-  map: Record<string, SessionModelTokens> | undefined,
-  model: string | undefined,
-  i: number,
-  o: number,
-  cr: number,
-  cw: number,
-): Record<string, SessionModelTokens> | undefined {
-  if (!model || (i === 0 && o === 0 && cr === 0 && cw === 0)) return map;
-  const nextMap = map ?? {};
-  const prev = nextMap[model] ?? [0, 0, 0, 0];
-  const next: SessionModelTokens = [prev[0] + i, prev[1] + o, prev[2] + cr, prev[3] + cw];
-  if (next[0] <= 0 && next[1] <= 0 && next[2] <= 0 && next[3] <= 0) {
-    delete nextMap[model];
-    return Object.keys(nextMap).length > 0 ? nextMap : undefined;
-  }
-  nextMap[model] = next;
-  return nextMap;
-}
-
-function seedLegacySessionBilled(entry: SessionEntry): void {
-  if (entry.cost <= 0 || entry.bt !== undefined || !entry.models) return;
-  const bt: Record<string, SessionModelTokens> = {};
-  for (const [model, tuple] of Object.entries(entry.models)) {
-    bt[model] = [tuple[0], tuple[1], tuple[2], tuple[3]];
-  }
-  if (Object.keys(bt).length > 0) entry.bt = bt;
-}
-
 /** Applies one normalized call to a session's aggregate. Unknown sessions only
  *  materialize for positive deltas, so revoke passes cannot resurrect entries. */
 export function applySession(sessions: Record<string, SessionEntry>, harness: string, sid: string, delta: SessionDelta): void {
@@ -286,7 +270,7 @@ export interface ScanState {
   meta: { lastScanAt: number | null; scanError: string | null };
 }
 
-export const MAX_RECENT_PER_AGENT = 400;
+export { MAX_RECENT_PER_AGENT } from "./recent-calls";
 
 export function emptyState(): ScanState {
   return {
@@ -319,70 +303,6 @@ export function pluginDataDir(): string {
 /** Bucket keys are `hourKey \u0001 harness \u0001 model \u0001 project`, where hourKey is `YYYY-MM-DDTHH`. */
 export function bucketKey(hourKey: string, harness: string, model: string, project: string): string {
   return [hourKey, harness, model, project].join("\u0001");
-}
-
-function addTokenTuple(target: TokenTuple | undefined, delta: readonly [number, number, number, number]): TokenTuple | undefined {
-  const next: TokenTuple = [
-    (target?.[0] ?? 0) + delta[0],
-    (target?.[1] ?? 0) + delta[1],
-    (target?.[2] ?? 0) + delta[2],
-    (target?.[3] ?? 0) + delta[3],
-  ];
-  if (next[0] <= 0 && next[1] <= 0 && next[2] <= 0 && next[3] <= 0) return undefined;
-  return next;
-}
-
-export function addBucketByKey(
-  buckets: Record<string, UsageBucket>,
-  key: string,
-  delta: Partial<UsageBucket> & { r: number },
-): void {
-  let bucket = buckets[key];
-  const isNew = !bucket;
-  if (!bucket) {
-    bucket = { r: 0, i: 0, o: 0, cr: 0, cw: 0, rz: 0, cost: 0, credits: 0 };
-    buckets[key] = bucket;
-  } else if (bucket.bt === undefined && bucket.cost > 0 && ((delta.cost ?? 0) > 0 || delta.bt !== undefined || delta.r > 0)) {
-    // Legacy bucket had reported cost without `bt`: seed its prior tokens as billed before mixing.
-    bucket.bt = [bucket.i, bucket.o, bucket.cr, bucket.cw];
-  }
-  const di = delta.i ?? 0;
-  const do_ = delta.o ?? 0;
-  const dcr = delta.cr ?? 0;
-  const dcw = delta.cw ?? 0;
-  const dcost = delta.cost ?? 0;
-  bucket.r += delta.r;
-  bucket.i += di;
-  bucket.o += do_;
-  bucket.cr += dcr;
-  bucket.cw += dcw;
-  bucket.rz += delta.rz ?? 0;
-  bucket.cost += dcost;
-  bucket.credits += delta.credits ?? 0;
-  if (delta.bt !== undefined) {
-    const nextBt = addTokenTuple(bucket.bt, delta.bt);
-    if (nextBt) bucket.bt = nextBt;
-    else delete bucket.bt;
-  } else if (dcost > 0) {
-    const nextBt = addTokenTuple(bucket.bt, [di, do_, dcr, dcw]);
-    if (nextBt) bucket.bt = nextBt;
-    else delete bucket.bt;
-  } else if (isNew && bucket.bt) {
-    delete bucket.bt;
-  }
-  if (bucket.cost <= 0 && bucket.bt) delete bucket.bt;
-  if (
-    bucket.r <= 0 &&
-    bucket.i <= 0 &&
-    bucket.o <= 0 &&
-    bucket.cr <= 0 &&
-    bucket.cw <= 0 &&
-    bucket.rz <= 0 &&
-    bucket.cost <= 0 &&
-    bucket.credits <= 0
-  ) {
-    delete buckets[key];
-  }
 }
 
 export function addBucket(
@@ -422,155 +342,6 @@ export function recordFileSession(
   applySession(fileSessions, harness, sid, delta);
 }
 
-export function mergeSessionEntry(
-  sessions: Record<string, SessionEntry>,
-  key: string,
-  entry: SessionEntry,
-  sign: 1 | -1 = 1,
-): void {
-  let target = sessions[key];
-  if (!target) {
-    if (sign < 0 || entry.r <= 0) return;
-    target = { s: entry.s, e: entry.e, r: 0, i: 0, o: 0, cr: 0, cw: 0, rz: 0, cost: 0, credits: 0, p: entry.p };
-    sessions[key] = target;
-  } else if (sign > 0 && target.cost > 0 && target.bt === undefined && entry.bt !== undefined) {
-    seedLegacySessionBilled(target);
-  }
-  target.r += sign * entry.r;
-  target.i += sign * entry.i;
-  target.o += sign * entry.o;
-  target.cr += sign * entry.cr;
-  target.cw += sign * entry.cw;
-  target.rz += sign * entry.rz;
-  target.cost += sign * entry.cost;
-  target.credits += sign * entry.credits;
-  if (entry.models) {
-    for (const [model, tuple] of Object.entries(entry.models)) {
-      target.models = applyModelTuple(target.models, model, sign * tuple[0], sign * tuple[1], sign * tuple[2], sign * tuple[3]);
-    }
-  }
-  if (entry.bt) {
-    for (const [model, tuple] of Object.entries(entry.bt)) {
-      target.bt = applyModelTuple(target.bt, model, sign * tuple[0], sign * tuple[1], sign * tuple[2], sign * tuple[3]);
-    }
-  } else if (sign > 0 && entry.cost > 0 && entry.models && target.bt !== undefined) {
-    for (const [model, tuple] of Object.entries(entry.models)) {
-      target.bt = applyModelTuple(target.bt, model, tuple[0], tuple[1], tuple[2], tuple[3]);
-    }
-  }
-  if (target.cost <= 0 && target.bt) delete target.bt;
-  if (sign > 0) {
-    if (entry.p && !target.p) target.p = entry.p;
-    if (entry.title && !target.title) target.title = entry.title;
-    if (entry.s > 0 && (target.s === 0 || entry.s < target.s)) target.s = entry.s;
-    if (entry.e > target.e) target.e = entry.e;
-  }
-  if (target.r <= 0 && target.i <= 0 && target.o <= 0 && target.cr <= 0 && target.cw <= 0) {
-    delete sessions[key];
-  }
-}
-
-export function mergeBuckets(
-  target: Record<string, UsageBucket>,
-  source: Record<string, UsageBucket> | undefined,
-  sign: 1 | -1 = 1,
-): void {
-  if (!source) return;
-  for (const [key, bucket] of Object.entries(source)) {
-    const existing = target[key];
-    const bt: TokenTuple | undefined = bucket.bt
-      ? [sign * bucket.bt[0], sign * bucket.bt[1], sign * bucket.bt[2], sign * bucket.bt[3]]
-      : sign > 0 && bucket.cost > 0 && existing?.bt !== undefined
-        ? [bucket.i, bucket.o, bucket.cr, bucket.cw]
-        : undefined;
-    addBucketByKey(target, key, {
-      r: sign * bucket.r,
-      i: sign * bucket.i,
-      o: sign * bucket.o,
-      cr: sign * bucket.cr,
-      cw: sign * bucket.cw,
-      rz: sign * bucket.rz,
-      cost: sign * bucket.cost,
-      credits: sign * bucket.credits,
-      ...(bt !== undefined ? { bt } : {}),
-    });
-  }
-}
-
-function dropRecentForFile(state: ScanState, filePath: string | undefined): void {
-  if (!filePath) return;
-  for (const [harness, list] of Object.entries(state.recent)) {
-    if (!Array.isArray(list) || list.length === 0) continue;
-    const filtered = list.filter((record) => record.f !== filePath);
-    if (filtered.length !== list.length) state.recent[harness] = filtered;
-  }
-}
-
-/** Moves a deleted file's recorded contribution into `state.archive` so future active-file shrinks cannot erase it. */
-export function archiveFileContribution(state: ScanState, fileState: FileState, filePath?: string): void {
-  const hasBuckets = Boolean(fileState.buckets && Object.keys(fileState.buckets).length > 0);
-  const hasSessions = Boolean(fileState.sessions && Object.keys(fileState.sessions).length > 0);
-  if (!hasBuckets && !hasSessions) return;
-  state.archive ??= { buckets: {}, sessions: {} };
-  mergeBuckets(state.archive.buckets, fileState.buckets, 1);
-  if (fileState.sessions) {
-    for (const [key, entry] of Object.entries(fileState.sessions)) {
-      mergeSessionEntry(state.archive.sessions, key, entry, 1);
-    }
-  }
-  if (filePath) {
-    state.archive.files ??= {};
-    const snapshot: ArchivedFileState = {};
-    if (hasBuckets) snapshot.buckets = sanitizeBuckets(fileState.buckets);
-    if (hasSessions) snapshot.sessions = sanitizeSessions(fileState.sessions);
-    if (fileState.ledgerFrom0) snapshot.ledgerFrom0 = true;
-    state.archive.files[filePath] = snapshot;
-  }
-}
-
-/** Surgically revokes a single shrunk file's contribution from `state` without disturbing any other file or archive. */
-export function revokeFileContribution(state: ScanState, fileState: FileState, filePath?: string): void {
-  mergeBuckets(state.buckets, fileState.buckets, -1);
-  if (fileState.sessions) {
-    for (const [key, entry] of Object.entries(fileState.sessions)) {
-      mergeSessionEntry(state.sessions, key, entry, -1);
-    }
-  }
-  dropRecentForFile(state, filePath);
-}
-
-/**
- * Revokes a previously archived file's contribution when the path reappears on disk
- * (e.g. remounted drive or sync-tool rename-and-replace).
- */
-export function revokeArchivedFile(state: ScanState, filePath: string): "none" | "revoked" | "legacy_reset" {
-  const archived = state.archive?.files?.[filePath];
-  if (!archived || !state.archive) return "none";
-  delete state.archive.files![filePath];
-  if (state.archive.files && Object.keys(state.archive.files).length === 0) delete state.archive.files;
-
-  mergeBuckets(state.archive.buckets, archived.buckets, -1);
-  if (archived.sessions) {
-    for (const [key, entry] of Object.entries(archived.sessions)) {
-      mergeSessionEntry(state.archive.sessions, key, entry, -1);
-    }
-  }
-  if (Object.keys(state.archive.buckets).length === 0 && Object.keys(state.archive.sessions).length === 0) {
-    delete state.archive;
-  }
-
-  if (!archived.ledgerFrom0) return "legacy_reset";
-
-  mergeBuckets(state.buckets, archived.buckets, -1);
-  if (archived.sessions) {
-    for (const [key, entry] of Object.entries(archived.sessions)) {
-      mergeSessionEntry(state.sessions, key, entry, -1);
-    }
-  }
-  dropRecentForFile(state, filePath);
-  return "revoked";
-}
-
 /**
  * Prunes archived (vanished-source) history older than `retentionDays`.
  * `retentionDays <= 0` means unlimited retention (no pruning).
@@ -581,75 +352,7 @@ export function pruneArchivedHistory(
   retentionDays: number = DEFAULT_ARCHIVE_RETENTION_DAYS,
   now = Date.now(),
 ): void {
-  if (!Number.isFinite(retentionDays) || retentionDays <= 0) return;
-  const cutoffMs = now - retentionDays * 86_400_000;
-  const cutoffHour = localHourKey(cutoffMs);
-
-  if (state.archive) {
-    for (const [key, bucket] of Object.entries(state.archive.buckets)) {
-      const hour = key.split("\u0001", 1)[0] ?? "";
-      if (hour && hour < cutoffHour) {
-        addBucketByKey(state.buckets, key, {
-          r: -bucket.r,
-          i: -bucket.i,
-          o: -bucket.o,
-          cr: -bucket.cr,
-          cw: -bucket.cw,
-          rz: -bucket.rz,
-          cost: -bucket.cost,
-          credits: -bucket.credits,
-          ...(bucket.bt ? { bt: [-bucket.bt[0], -bucket.bt[1], -bucket.bt[2], -bucket.bt[3]] } : {}),
-        });
-        delete state.archive.buckets[key];
-        if (state.archive.files) {
-          for (const fileEntry of Object.values(state.archive.files)) {
-            if (fileEntry.buckets) delete fileEntry.buckets[key];
-          }
-        }
-      }
-    }
-    for (const [key, entry] of Object.entries(state.archive.sessions)) {
-      if (entry.e > 0 && entry.e < cutoffMs) {
-        mergeSessionEntry(state.sessions, key, entry, -1);
-        delete state.archive.sessions[key];
-        if (state.archive.files) {
-          for (const fileEntry of Object.values(state.archive.files)) {
-            if (fileEntry.sessions) delete fileEntry.sessions[key];
-          }
-        }
-      }
-    }
-    if (state.archive.files) {
-      for (const [filePath, fileEntry] of Object.entries(state.archive.files)) {
-        if (fileEntry.buckets && Object.keys(fileEntry.buckets).length === 0) delete fileEntry.buckets;
-        if (fileEntry.sessions && Object.keys(fileEntry.sessions).length === 0) delete fileEntry.sessions;
-        if (!fileEntry.buckets && !fileEntry.sessions) delete state.archive.files[filePath];
-      }
-      if (Object.keys(state.archive.files).length === 0) delete state.archive.files;
-    }
-    if (Object.keys(state.archive.buckets).length === 0 && Object.keys(state.archive.sessions).length === 0) {
-      delete state.archive;
-    }
-  }
-
-  if (state.agy) {
-    for (const [sid, conv] of Object.entries(state.agy)) {
-      if (!conv.archived) continue;
-      let latestHour = "";
-      for (const key of Object.keys(conv.buckets)) {
-        const hour = key.split("\u0001", 1)[0] ?? "";
-        if (hour > latestHour) latestHour = hour;
-      }
-      const sessionExpired = conv.session ? conv.session.e > 0 && conv.session.e < cutoffMs : true;
-      const bucketsExpired = !latestHour || latestHour < cutoffHour;
-      if (sessionExpired && bucketsExpired) {
-        mergeBuckets(state.buckets, conv.buckets, -1);
-        if (conv.session) mergeSessionEntry(state.sessions, `agy\u0001${sid}`, conv.session, -1);
-        delete state.agy[sid];
-      }
-    }
-    if (Object.keys(state.agy).length === 0) delete state.agy;
-  }
+  pruneArchivedHistoryAt(state, retentionDays, now);
 }
 
 /**
@@ -657,95 +360,7 @@ export function pruneArchivedHistory(
  * record (Claude streaming snapshots), the existing entry is replaced in place.
  */
 export function recordCall(state: ScanState, harness: string, record: CallRecord, replaceId?: string): void {
-  let list = state.recent[harness];
-  if (!list) {
-    list = [];
-    state.recent[harness] = list;
-  }
-  if (replaceId) {
-    const floor = Math.max(0, list.length - 32);
-    for (let index = list.length - 1; index >= floor; index -= 1) {
-      if (list[index]?.id === replaceId) {
-        list[index] = record;
-        return;
-      }
-    }
-  }
-  list.push(record);
-  if (list.length > MAX_RECENT_PER_AGENT) list.splice(0, list.length - MAX_RECENT_PER_AGENT);
-}
-
-function finite(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function sanitizeTokenTuple(raw: unknown): TokenTuple | undefined {
-  if (!Array.isArray(raw) || raw.length < 4) return undefined;
-  const entry: TokenTuple = [finite(raw[0]), finite(raw[1]), finite(raw[2]), finite(raw[3])];
-  return entry[0] > 0 || entry[1] > 0 || entry[2] > 0 || entry[3] > 0 ? entry : undefined;
-}
-
-export function sanitizeBuckets(raw: unknown): Record<string, UsageBucket> {
-  const buckets: Record<string, UsageBucket> = {};
-  if (!raw || typeof raw !== "object") return buckets;
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!value || typeof value !== "object") continue;
-    const record = value as Record<string, unknown>;
-    const bucket: UsageBucket = {
-      r: finite(record.r),
-      i: finite(record.i),
-      o: finite(record.o),
-      cr: finite(record.cr),
-      cw: finite(record.cw),
-      rz: finite(record.rz),
-      cost: finite(record.cost),
-      credits: finite(record.credits),
-    };
-    const bt = sanitizeTokenTuple(record.bt);
-    if (bt && bucket.cost > 0) bucket.bt = bt;
-    buckets[key] = bucket;
-  }
-  return buckets;
-}
-
-function sanitizeSessionModels(raw: unknown): Record<string, SessionModelTokens> | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const models: Record<string, SessionModelTokens> = {};
-  for (const [model, tuple] of Object.entries(raw as Record<string, unknown>)) {
-    if (!model) continue;
-    const entry = sanitizeTokenTuple(tuple);
-    if (entry) models[model] = entry;
-  }
-  return Object.keys(models).length > 0 ? models : undefined;
-}
-
-export function sanitizeSessions(raw: unknown): Record<string, SessionEntry> {
-  const sessions: Record<string, SessionEntry> = {};
-  if (!raw || typeof raw !== "object") return sessions;
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!value || typeof value !== "object") continue;
-    const record = value as Record<string, unknown>;
-    const models = sanitizeSessionModels(record.models);
-    const bt = sanitizeSessionModels(record.bt);
-    const entry: SessionEntry = {
-      s: finite(record.s),
-      e: finite(record.e),
-      r: finite(record.r),
-      i: finite(record.i),
-      o: finite(record.o),
-      cr: finite(record.cr),
-      cw: finite(record.cw),
-      rz: finite(record.rz),
-      cost: finite(record.cost),
-      credits: finite(record.credits),
-      p: typeof record.p === "string" ? record.p : "",
-    };
-    if (typeof record.title === "string") entry.title = record.title;
-    if (models) entry.models = models;
-    if (bt && entry.cost > 0) entry.bt = bt;
-    sessions[key] = entry;
-  }
-  return sessions;
+  recordRecentCall(state.recent, harness, record, replaceId);
 }
 
 function sanitizeArchiveFiles(raw: unknown): Record<string, ArchivedFileState> | undefined {
@@ -789,55 +404,9 @@ function sanitizeAgyArchive(raw: unknown): Record<string, AgyConversationArchive
 }
 
 export async function loadState(dir: string): Promise<ScanState> {
-  try {
-    const text = await readFile(join(dir, "state.json"), "utf8");
-    const parsed = JSON.parse(text) as Partial<ScanState>;
-    if (!parsed || typeof parsed !== "object" || parsed.version !== STATE_VERSION) return emptyState();
-    const state = emptyState();
-    state.buckets = sanitizeBuckets(parsed.buckets);
-    state.sessions = sanitizeSessions(parsed.sessions);
-    state.files = (parsed.files as ScanState["files"]) ?? {};
-    state.recent = (parsed.recent as ScanState["recent"]) ?? {};
-    state.opencode = {
-      watermark: finite(parsed.opencode?.watermark),
-      lastId: typeof parsed.opencode?.lastId === "string" ? parsed.opencode.lastId : "",
-      legacyWatermark:
-        typeof parsed.opencode?.legacyWatermark === "number" ? parsed.opencode.legacyWatermark : undefined,
-      legacyLastId:
-        typeof parsed.opencode?.legacyLastId === "string" ? parsed.opencode.legacyLastId : undefined,
-      seen: Array.isArray(parsed.opencode?.seen)
-        ? parsed.opencode.seen.filter((id): id is string => typeof id === "string")
-        : undefined,
-    };
-    state.pi = { seen: Array.isArray(parsed.pi?.seen) ? (parsed.pi.seen as string[]).filter((k) => typeof k === "string") : [] };
-    state.hosts = (parsed.hosts as ScanState["hosts"]) ?? {};
-    if (parsed.archive && typeof parsed.archive === "object") {
-      const archiveBuckets = sanitizeBuckets(parsed.archive.buckets);
-      const archiveSessions = sanitizeSessions(parsed.archive.sessions);
-      const archiveFiles = sanitizeArchiveFiles(parsed.archive.files);
-      if (Object.keys(archiveBuckets).length > 0 || Object.keys(archiveSessions).length > 0) {
-        state.archive = { buckets: archiveBuckets, sessions: archiveSessions, ...(archiveFiles ? { files: archiveFiles } : {}) };
-      }
-    }
-    const agy = sanitizeAgyArchive(parsed.agy);
-    if (agy) state.agy = agy;
-    state.meta = {
-      lastScanAt: typeof parsed.meta?.lastScanAt === "number" ? parsed.meta.lastScanAt : null,
-      scanError: typeof parsed.meta?.scanError === "string" ? parsed.meta.scanError : null,
-    };
-    return state;
-  } catch {
-    return emptyState();
-  }
+  return await readStateVerified(dir);
 }
 
 export async function saveState(dir: string, state: ScanState): Promise<void> {
-  pruneSessions(state.sessions);
-  for (const host of Object.values(state.hosts ?? {})) if (host?.sessions) pruneSessions(host.sessions);
-  await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
-  const file = join(dir, "state.json");
-  const temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
-  await writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
-  await rename(temporary, file);
-  await chmod(dir, 0o700).catch(() => {});
+  await saveStateVerified(dir, state);
 }

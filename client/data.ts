@@ -1,6 +1,7 @@
-import { useRpc } from "@getpaseo/plugin/client";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { usageAgentRpc, usageAgentsGetRpc, usageAgentsSetRpc, usagePrefsGetRpc, usagePrefsSetRpc, usageRefreshRpc, usageReportRpc, usageUpdateCheckRpc, type UsageGranularity, type UsageRangeKey } from "../shared/usage";
+import { usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { usageAgentsGetRpc, usageAgentsSetRpc, usagePrefsGetRpc, usagePrefsSetRpc, usageQueryRpc, usageRefreshRpc, usageUpdateCheckRpc, type UsageQueryInput } from "../shared/usage";
+import { invalidateUsage, usageTodayOptions, usageUnpricedOptions, usageViewOptions } from "./query";
 
 export const PREFS_QUERY_KEY = ["agent-usage-prefs"] as const;
 
@@ -9,27 +10,35 @@ export interface CustomRange {
   to: string;
 }
 
-export function useUsageReport(range: UsageRangeKey, origin?: string, custom?: CustomRange, granularity: UsageGranularity = "day") {
-  const call = useRpc(usageReportRpc);
-  return useQuery({
-    queryKey: ["agent-usage", range, origin ?? "aggregate", custom ? `${custom.from}~${custom.to}` : "", granularity],
-    queryFn: () => call({ range, origin, ...(custom ? { from: custom.from, to: custom.to } : {}), granularity }),
-    placeholderData: keepPreviousData,
-    staleTime: 10_000,
-    refetchInterval: (query) => (query.state.data?.scanning ? 2_500 : 30_000),
-  });
+const hostIds = new WeakMap<object, string>();
+let nextHostId = 0;
+
+function useUsageHost() {
+  const paseo = usePaseo();
+  let hostId = hostIds.get(paseo);
+  if (!hostId) {
+    hostId = String(++nextHostId);
+    hostIds.set(paseo, hostId);
+  }
+  return hostId;
 }
 
-export function useAgentReport(agent: string, range: UsageRangeKey, enabled = true, origin?: string, custom?: CustomRange, granularity: UsageGranularity = "day") {
-  const call = useRpc(usageAgentRpc);
-  return useQuery({
-    queryKey: ["agent-usage-agent", agent, range, origin ?? "aggregate", custom ? `${custom.from}~${custom.to}` : "", granularity],
-    queryFn: () => call({ agent, range, origin, ...(custom ? { from: custom.from, to: custom.to } : {}), granularity }),
-    enabled,
-    placeholderData: keepPreviousData,
-    staleTime: 10_000,
-    refetchInterval: 30_000,
-  });
+export function useUsageView(input: Extract<UsageQueryInput, { kind: "view" }>, enabled: boolean) {
+  return useQuery(usageViewOptions(useQueryClient(), useUsageHost(), useRpc(usageQueryRpc), input, enabled));
+}
+
+export function useUsageToday() {
+  return useQuery(usageTodayOptions(useQueryClient(), useUsageHost(), useRpc(usageQueryRpc)));
+}
+
+export function useUnpricedModels() {
+  return useQuery(usageUnpricedOptions(useQueryClient(), useUsageHost(), useRpc(usageQueryRpc)));
+}
+
+export function useInvalidateUsage() {
+  const client = useQueryClient();
+  const hostId = useUsageHost();
+  return () => invalidateUsage(client, hostId);
 }
 
 export function useAgentsConfig() {

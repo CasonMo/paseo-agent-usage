@@ -53,3 +53,17 @@ export function focusAfterAction(os: PlatformOSType, target: FocusTarget | null,
 export function focusCardHelp(os: PlatformOSType, help: FocusTarget | null) {
   focusAfterAction(os, help, null);
 }
+
+declare const window: EventTarget;
+
+export function listenForEscape(os: PlatformOSType, onClose: () => void) {
+  if (os !== "web" || typeof window === "undefined") return;
+  function handleKey(event: Event) {
+    if (!("key" in event) || event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+  }
+  window.addEventListener("keydown", handleKey, true);
+  return () => window.removeEventListener("keydown", handleKey, true);
+}

@@ -15,6 +15,7 @@
 
 - 看板顶部展示可关闭的「开源共创」横幅，可直接前往 GitHub 提 Issue 或提 PR；关闭状态会持久化并永久隐藏该横幅，配置页仍保留按问题、功能需求和 Agent 接入分类的 Issue 模板入口
 - 顶部是胶囊筛选条：设备选择（聚合 / 本机 / 各远端）、Agent 选择（总览 + Claude Code / Codex / OpenCode / Pi / Antigravity (agy) / Codebuddy Code）、时间范围与粒度，右侧是配置与刷新；下一行是胶囊页签（总览、构成、效率、节奏、会话、对比）和页面操作，页面提示单独一行
+- 筛选菜单在按钮下方展开，靠近右边缘时向左避让，不遮暗图表；选择选项、点击外部或按 Esc 关闭
 - 看板根据实际可用宽度排成一列或两列，「用量脉搏」指标条按容器宽度排成 5 / 4 / 2 / 1 列。缩放和旋转只调整显示，不保存布局或重新取数。可用 Tab 移动焦点、Enter 或空格激活页签、指标、说明和分页，用 Esc 关闭说明。在用量页还有快捷键：R 刷新、D 打开日期范围、E 切换布局编辑、1–6 切换页面（可在 Paseo 设置 → 快捷键里改）。
 - 总览：用量脉搏、趋势（全部/非缓存 Token 堆叠、请求、成本、7 日预测）、周期对比、异常日、Agent 份额、主机对比
 - 构成：Token 构成、模型/项目排行与集中度、Agent × 模型、项目 × Agent、矩形占比
@@ -94,6 +95,7 @@ Interface: the "Usage" row at the bottom of the sidebar shows today's tokens; cl
 
 - The dashboard header shows a dismissible open-source co-creation banner with direct GitHub issue and pull-request links; dismissal is persisted and hides the banner permanently, while Settings keeps the issue-template entries for bugs, feature requests, and new agents
 - A pill filter bar holds the device selector (aggregate / local / each remote), agent selector (overview + Claude Code / Codex / OpenCode / Pi / Antigravity (agy) / Codebuddy Code), range and granularity, with Settings and Refresh beside them; the next row is a segmented pill of page tabs plus the page actions, and the page hint sits on its own line
+- Filter menus open below their buttons and shift left near the right edge without dimming the chart; pick an option, click outside or press Escape to dismiss
 - The dashboard fits one or two cards per row, and the usage-pulse tiles flow five, four, two or one per row by container width. Zoom and rotation change the layout without saving it or fetching more data. Use Tab to move focus, Enter or Space to activate tabs, metrics, help and paging, and Escape to dismiss help. On the usage screen R refreshes, D opens the date range, E toggles layout editing, and 1-6 switch pages (rebindable in Paseo Settings -> Shortcuts).
 - Overview: usage pulse, token-type stack / requests / cost / 7-day forecast trend, period comparison, outlier days, agent share, host comparison
 - Composition: token mix, model/project ranking with concentration, agent × model and project × agent heatmaps, share map

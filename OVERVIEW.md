@@ -15,6 +15,7 @@
 
 - 看板顶部展示可关闭的「开源共创」横幅，可直接前往 GitHub 提 Issue 或提 PR；关闭状态会持久化并永久隐藏该横幅，配置页仍保留按问题、功能需求和 Agent 接入分类的 Issue 模板入口
 - 顶部用紧凑工具栏提供设备选择（聚合 / 本机 / 各远端）、Agent 选择（总览 + Claude Code / Codex / OpenCode / Pi / Antigravity (agy) / Codebuddy Code）、时间范围与粒度；页面内的页签和卡片负责分析内容
+- 桌面端四个筛选菜单在按钮下方展开，靠近右边缘时向左避让，不遮暗图表。选择选项、点击菜单外部或按 Esc 即可关闭；紧凑布局保留居中弹层。
 - 总览：用量脉搏、趋势（全部/非缓存 Token 堆叠、请求、成本、7 日预测）、周期对比、异常日、Agent 份额、主机对比
 - 构成：Token 构成、模型/项目排行与集中度、Agent × 模型、项目 × Agent、矩形占比
 - 效率：缓存命中率、缓存读写、请求均量、输入输出结构、模型效率象限、成本趋势/效率、累计曲线
@@ -80,6 +81,7 @@ Interface: the "Usage" row at the bottom of the sidebar shows today's tokens; cl
 
 - The dashboard header shows a dismissible open-source co-creation banner with direct GitHub issue and pull-request links; dismissal is persisted and hides the banner permanently, while Settings keeps the issue-template entries for bugs, feature requests, and new agents
 - Device selector (aggregate / local / each remote), agent selector (overview + Claude Code / Codex / OpenCode / Pi / Antigravity (agy) / Codebuddy Code), range and granularity stay in a compact toolbar; page tabs and cards hold the analysis
+- Desktop filters open below their buttons and shift left near the right edge without dimming the charts. Select an option, click outside or press Esc to dismiss. Compact layouts keep the centered picker.
 - Overview: usage pulse, token-type stack / requests / cost / 7-day forecast trend, period comparison, outlier days, agent share, host comparison
 - Composition: token mix, model/project ranking with concentration, agent × model and project × agent heatmaps, share map
 - Efficiency: cache hit and cache read/write, tokens per request, input/output structure, model efficiency map, cost trend/efficiency, cumulative usage

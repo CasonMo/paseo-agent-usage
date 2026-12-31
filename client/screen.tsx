@@ -1,17 +1,19 @@
 import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import type { TextStyle, ViewStyle } from "react-native";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import type { LayoutChangeEvent, TextStyle, ViewStyle } from "react-native";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { UsageGranularity, UsageRangeKey } from "../shared/usage";
 import { ConfigScreen } from "./config";
 import { Dashboard } from "./dashboard";
 import { fromAgentReport, fromReport } from "./dashboard-data";
+import { dropdownPosition } from "./dashboard-model";
 import { DateRangePicker } from "./date-range";
 import { PREFS_QUERY_KEY, useAgentReport, usePrefs, useRefreshUsage, useSetPrefs, useUpdateCheck, useUsageReport } from "./data";
 import { detectSystemLocale, useI18n, type Translate } from "./i18n";
 import { ISSUE_URL, PULL_REQUEST_URL } from "./links";
+import { listenForEscape } from "./web";
 
 type SelectKey = "device" | "agent" | "range" | "granularity";
 interface SelectOption { value: string; label: string }
@@ -63,7 +65,9 @@ export function UsageScreen(props: PluginScreenProps) {
   const [showNotes, setShowNotes] = useState(false);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [dismissingCommunity, setDismissingCommunity] = useState(false);
-  const [openSelect, setOpenSelect] = useState<SelectKey | null>(null);
+  const screenRef = useRef<View>(null);
+  const [selection, setSelection] = useState<{ key: SelectKey; trigger: View } | null>(null);
+  const openSelect = selection?.key;
   const [showCustomPicker, setShowCustomPicker] = useState(false);
   const queryClient = useQueryClient();
   const setPrefs = useSetPrefs();
@@ -86,7 +90,7 @@ export function UsageScreen(props: PluginScreenProps) {
       setCustomFrom(defaults.from);
       setCustomTo(defaults.to);
     }
-    setOpenSelect(null);
+    setSelection(null);
     setShowCustomPicker(false);
   }
   const refreshUsage = useRefreshUsage();
@@ -244,7 +248,7 @@ export function UsageScreen(props: PluginScreenProps) {
   }
 
   return (
-    <View style={styles.screen}>
+    <View ref={screenRef} collapsable={false} style={styles.screen}>
       <ScrollView contentContainerStyle={styles.content}>
         <View style={styles.headerRow}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, minWidth: 0 }}>
@@ -258,14 +262,14 @@ export function UsageScreen(props: PluginScreenProps) {
                 compact={compact}
                 label={t("toolbar.device")}
                 value={deviceTabs.find((item) => item.id === activeDevice)?.label ?? activeDevice}
-                onPress={() => setOpenSelect("device")}
+                onPress={(trigger) => setSelection({ key: "device", trigger })}
               />
               <CompactSelect
                 theme={theme}
                 compact={compact}
                 label={t("toolbar.agent")}
                 value={tabs.find((item) => item.id === activeTab)?.label ?? activeTab}
-                onPress={() => setOpenSelect("agent")}
+                onPress={(trigger) => setSelection({ key: "agent", trigger })}
               />
               <CompactSelect
                 theme={theme}
@@ -273,14 +277,14 @@ export function UsageScreen(props: PluginScreenProps) {
                 label={t("toolbar.range")}
                 value={rangeDisplay}
                 grow
-                onPress={() => setOpenSelect("range")}
+                onPress={(trigger) => setSelection({ key: "range", trigger })}
               />
               <CompactSelect
                 theme={theme}
                 compact={compact}
                 label={t("toolbar.granularity")}
                 value={granularities.find((item) => item.value === effectiveGranularity)?.label ?? effectiveGranularity}
-                onPress={() => setOpenSelect("granularity")}
+                onPress={(trigger) => setSelection({ key: "granularity", trigger })}
               />
               {effectiveRange === "custom" ? (
                 <Pressable accessibilityRole="button" onPress={() => setShowCustomPicker((value) => !value)} style={styles.dateButton}>
@@ -435,8 +439,11 @@ export function UsageScreen(props: PluginScreenProps) {
           )}
         </View>
       </ScrollView>
-      {selectSpec ? (
+      {selectSpec && selection ? (
         <SelectOverlay
+          key={compact ? "compact" : selection.key}
+          screenRef={screenRef}
+          trigger={selection.trigger}
           theme={theme}
           compact={compact}
           title={selectSpec.title}
@@ -444,9 +451,9 @@ export function UsageScreen(props: PluginScreenProps) {
           options={selectSpec.options}
           onSelect={(value) => {
             selectSpec.onSelect(value);
-            setOpenSelect(null);
+            setSelection(null);
           }}
-          onClose={() => setOpenSelect(null)}
+          onClose={() => setSelection(null)}
           closeLabel={t("common.close")}
         />
       ) : null}
@@ -465,14 +472,18 @@ function CompactSelect({
   compact: boolean;
   label: string;
   value: string;
-  onPress: () => void;
+  onPress: (trigger: View) => void;
   grow?: boolean;
 }) {
+  const trigger = useRef<View>(null);
   return (
     <Pressable
+      ref={trigger}
       accessibilityRole="button"
       accessibilityLabel={`${label}: ${value}`}
-      onPress={onPress}
+      onPress={() => {
+        if (trigger.current) onPress(trigger.current);
+      }}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -494,6 +505,8 @@ function CompactSelect({
 }
 
 function SelectOverlay({
+  screenRef,
+  trigger,
   theme,
   compact,
   title,
@@ -503,6 +516,8 @@ function SelectOverlay({
   onClose,
   closeLabel,
 }: {
+  screenRef: RefObject<View | null>;
+  trigger: View;
   theme: PluginScreenProps["theme"];
   compact: boolean;
   title: string;
@@ -512,37 +527,57 @@ function SelectOverlay({
   onClose: () => void;
   closeLabel: string;
 }) {
+  const [position, setPosition] = useState<ReturnType<typeof dropdownPosition> | null>(null);
+  const activeOption = useRef<View>(null);
+  const anchored = position !== null;
+  useEffect(() => compact ? undefined : listenForEscape(onClose), [compact, onClose]);
+  useEffect(() => {
+    if (!anchored) return;
+    activeOption.current?.focus();
+    return () => trigger.focus();
+  }, [anchored, trigger]);
+
+  function measureMenu(event: LayoutChangeEvent) {
+    const panel = event.nativeEvent.layout;
+    if (!screenRef.current) return;
+    trigger.measureLayout(screenRef.current, (left, top, width, height) => {
+      setPosition(dropdownPosition(panel, { x: left, y: top, width, height }));
+    }, onClose);
+  }
+
   return (
-    <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, elevation: 20 }}>
-      <Pressable accessible={false} onPress={onClose} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.35)" }} />
+    <View onLayout={compact ? undefined : measureMenu} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, elevation: 20 }}>
+      <Pressable accessible={false} onPress={onClose} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: compact ? "rgba(0,0,0,0.35)" : "transparent" }} />
       <View
         accessibilityViewIsModal
         onAccessibilityEscape={onClose}
         style={{
-          marginTop: compact ? 64 : 84,
-          alignSelf: "center",
-          width: compact ? "92%" : 420,
-          maxHeight: compact ? 430 : 520,
+          ...(compact
+            ? { marginTop: 64, alignSelf: "center", width: "92%", maxHeight: 430 }
+            : { position: "absolute", ...(position ?? { opacity: 0 }) }),
           backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,
           borderWidth: 1,
           borderRadius: 12,
-          padding: 12,
+          padding: compact ? 12 : 4,
           gap: 6,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ flex: 1, fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>{title}</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel={closeLabel} onPress={onClose} style={{ padding: 4 }}>
-            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>✕</Text>
-          </Pressable>
-        </View>
+        {compact ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Text style={{ flex: 1, fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>{title}</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel={closeLabel} onPress={onClose} style={{ padding: 4 }}>
+              <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>✕</Text>
+            </Pressable>
+          </View>
+        ) : null}
         <ScrollView style={{ maxHeight: compact ? 360 : 440 }}>
           {options.map((option) => {
             const active = option.value === value;
             return (
               <Pressable
                 key={option.value}
+                ref={active ? activeOption : undefined}
                 accessibilityRole="button"
                 accessibilityState={{ selected: active }}
                 onPress={() => onSelect(option.value)}
